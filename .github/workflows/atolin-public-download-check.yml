@@ -1,0 +1,23 @@
+name: Verify Atolin public APK
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/atolin-public-download-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      EXPECTED_SHA256: ebfe0d30deea1e66a51fecbb77e7fb7d147a8c4821ec7050bbd77a6697e0b0b1
+    steps:
+      - name: Check public HTTPS delivery
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --retry 2 --retry-delay 5 --connect-timeout 10 --max-time 25 'https://87.228.13.236/d/c915d17b1b8e072a/app.apk?verify=108' -o "$RUNNER_TEMP/Atolin.apk"
+          actual=$(sha256sum "$RUNNER_TEMP/Atolin.apk" | cut -d' ' -f1)
+          echo "Downloaded APK SHA256: $actual"
+          test "$actual" = "$EXPECTED_SHA256"
+          echo 'PASS: public APK matches the verified build'
