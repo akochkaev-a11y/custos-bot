@@ -65,6 +65,48 @@ jobs:
           fi
           ssh "${ssh_opts[@]}" root@62.122.216.100 'systemctl enable --now custos.service && sleep 8 && systemctl is-active custos.service'
           echo 'CUSTOS_ACTIVATED'
+      - name: Recover latest requested test attachment and verify byte upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10)
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'bash -se' <<'SH'
+          set -euo pipefail
+          systemctl is-active --quiet custos.service
+          runuser -u custos -- python3 - <<'PY'
+          import json,sys,time
+          from pathlib import Path
+          sys.path.insert(0,'/opt/custos')
+          from custos import API,Custos
+          config=json.loads(Path('/etc/custos/config.json').read_text())
+          bot=Custos(config.get('data_dir','/var/lib/custos'),API(config['token']),config['setup_code'])
+          row=bot.db.execute("SELECT key,body FROM outbox WHERE key LIKE '%:reply:media' ORDER BY rowid DESC LIMIT 1").fetchone()
+          if row is None:
+              print('NO_RECENT_REQUESTED_ATTACHMENT')
+              raise SystemExit(0)
+          payload=json.loads(row[1])['message']
+          if time.time()-payload.get('date',0)>86400:
+              print('NO_RECENT_REQUESTED_ATTACHMENT')
+              raise SystemExit(0)
+          recovery_key=row[0]+':download-recovery'
+          before=int(bot.get('media_uploads'))
+          with bot.db:
+              bot.enqueue(recovery_key,message=payload)
+          print('RECOVERY_QUEUED')
+          for _ in range(15):
+              time.sleep(2)
+              result=bot.db.execute('SELECT done FROM outbox WHERE key=?',(recovery_key+':media',)).fetchone()
+              if result and result[0]:
+                  break
+          print('MEDIA_UPLOADS',int(bot.get('media_uploads')))
+          print('RECOVERY_QUEUE_DONE',bool(result and result[0]))
+          success=int(bot.get('media_uploads'))>before
+          print('RECOVERED_BY_UPLOAD',success)
+          bot.db.close()
+          if not success:
+              raise SystemExit(1)
+          PY
+          SH
       - name: Remove temporary private identity
         if: always()
         run: rm -f -- "$RUNNER_TEMP/custos-key"
