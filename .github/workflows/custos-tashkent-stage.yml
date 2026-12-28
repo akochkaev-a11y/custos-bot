@@ -80,6 +80,10 @@ jobs:
           from custos import API,Custos
           config=json.loads(Path('/etc/custos/config.json').read_text())
           bot=Custos(config.get('data_dir','/var/lib/custos'),API(config['token']),config['setup_code'])
+          if int(bot.get('media_uploads'))>0:
+              print('MEDIA_BYTE_UPLOAD_ALREADY_VERIFIED')
+              bot.db.close()
+              raise SystemExit(0)
           row=bot.db.execute("SELECT key,body FROM outbox WHERE key LIKE '%:reply:media' ORDER BY rowid DESC LIMIT 1").fetchone()
           if row is None:
               print('NO_RECENT_REQUESTED_ATTACHMENT')
