@@ -248,7 +248,7 @@ class ArchiveTests(unittest.TestCase):
         self.join_friend(accept=False)
         self.assertFalse(self.bot.member(99))
         notices=' '.join(q.get('text','') for q in self.queued() if q.get('recipient')==99)
-        self.assertIn('Копии доступны тебе и администратору.',notices)
+        self.assertIn('Копии отправляются администратору.',notices)
         self.assertNotIn('/accept',notices)
         self.event(24,business_connection={'id':'friend99','user':{'id':99},'is_enabled':True})
         self.assertIsNone(self.bot.db.execute("SELECT * FROM connection_users WHERE conn='friend99'").fetchone())
@@ -278,7 +278,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(self.bot.member(999))
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM connection_users').fetchone()[0],0)
 
-    def test_friends_receive_only_own_copies_and_admin_receives_both(self):
+    def test_only_admin_receives_participant_archive_copies(self):
         self.pair()
         self.join_friend(99,20)
         self.join_friend(100,30)
@@ -289,13 +289,13 @@ class ArchiveTests(unittest.TestCase):
             self.event(uid,business_message=m)
         for q in self.queued():
             source=q['source_user']
-            self.assertIn(q['recipient'],[source,42])
+            self.assertEqual(q['recipient'],42)
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],2)
         for _ in range(10):
             self.bot.deliver_one()
         photos=[params for method,params in self.api.calls if method=='sendPhoto' and 'photo' in params]
         self.assertEqual({(p['chat_id'],p['photo']) for p in photos},
-                         {(42,'fid-99'),(99,'fid-99'),(42,'fid-100'),(100,'fid-100')})
+                         {(42,'fid-99'),(42,'fid-100')})
 
     def test_friend_edits_and_deletes_are_mirrored_without_other_friends(self):
         self.pair()
@@ -307,7 +307,7 @@ class ArchiveTests(unittest.TestCase):
         self.event(42,deleted_business_messages={'business_connection_id':'friend99',
                    'chat':{'id':123},'message_ids':[1]})
         copies=self.queued()
-        self.assertEqual({q['recipient'] for q in copies},{42,99})
+        self.assertEqual({q['recipient'] for q in copies},{42})
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM versions').fetchone()[0],2)
         self.assertTrue(any('Удалено сообщение' in q.get('text','') for q in copies))
         self.assertTrue(any('Было:' in q.get('text','') for q in copies))
@@ -321,7 +321,7 @@ class ArchiveTests(unittest.TestCase):
         m['reply_to_message']['photo']=[{'file_id':'reply-fid','file_unique_id':'reply-unique'}]
         self.event(30,business_message=m)
         photos=[q for q in self.queued() if 'message' in q]
-        self.assertEqual({q['recipient'] for q in photos},{42,99})
+        self.assertEqual({q['recipient'] for q in photos},{42})
 
     def test_stop_cancels_both_pending_copies_and_blocks_future_events(self):
         self.pair()
@@ -423,6 +423,31 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn('«Изм.»',texts)
         self.assertIn('а не реакцией',texts)
         self.assertTrue(any(method=='sendPhoto' and 'upload' in params for method,params in self.api.calls))
+
+
+
+    def test_old_queued_participant_copy_is_cancelled_but_admin_copy_is_sent(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.api.calls.clear()
+        self.bot.enqueue('legacy-friend-copy',text='private-old',recipient=99,source=99)
+        self.bot.enqueue('admin-copy',text='private-admin',recipient=42,source=99)
+        for _ in range(5):
+            self.bot.deliver_one()
+        self.assertEqual(self.api.calls,[('sendMessage',{'chat_id':42,'text':'private-admin'})])
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM outbox WHERE done=0').fetchone()[0],0)
+
+    def test_participant_keeps_connection_status_service_message(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.api.calls.clear()
+        self.event(30,business_connection={'id':'friend99','user':{'id':99},'is_enabled':False})
+        for _ in range(10):
+            self.bot.deliver_one()
+        self.assertTrue(any(method=='sendMessage' and params['chat_id']==99 and
+                            'отключена' in params['text'] for method,params in self.api.calls))
 
 
 if __name__=='__main__':
