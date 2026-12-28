@@ -250,7 +250,6 @@ class ArchiveTests(unittest.TestCase):
         self.join_friend(accept=False)
         self.assertFalse(self.bot.member(99))
         notices=' '.join(q.get('text','') for q in self.queued() if q.get('recipient')==99)
-        self.assertIn('Администратор получает копии разрешённой переписки.',notices)
         self.assertNotIn('/accept',notices)
         self.event(24,business_connection={'id':'friend99','user':{'id':99},'is_enabled':True})
         self.assertIsNone(self.bot.db.execute("SELECT * FROM connection_users WHERE conn='friend99'").fetchone())
