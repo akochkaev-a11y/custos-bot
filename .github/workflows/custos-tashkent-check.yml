@@ -1,0 +1,65 @@
+name: Custos Tashkent connectivity check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-tashkent-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Prepare existing deployment identity
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not raw or not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing deployment SSH key missing or invalid')
+          path=pathlib.Path(os.environ['RUNNER_TEMP'])/'custos-key'
+          path.write_text('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+          path.chmod(0o600)
+          PY
+      - name: Check newly provisioned server and Telegram HTTPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10 -o ServerAliveInterval=10)
+          ready=0
+          for attempt in 1 2 3 4; do
+            if ssh "${ssh_opts[@]}" root@62.122.216.100 'test "$(hostname)" = custos-tashkent-test'; then ready=1; break; fi
+            sleep 8
+          done
+          test "$ready" = 1
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'bash -se' <<'SH'
+          set -euo pipefail
+          printf 'SERVER_HOSTNAME='; hostname
+          printf 'OS='; . /etc/os-release; printf '%s\n' "$PRETTY_NAME"
+          printf 'CLOUD_INIT='; cloud-init status || true
+          printf 'TELEGRAM_HTTPS '
+          curl -4 --noproxy '*' --connect-timeout 10 --max-time 20 -sS -o /dev/null -w 'http=%{http_code} remote=%{remote_ip} tcp=%{time_connect} tls=%{time_appconnect}\n' https://api.telegram.org
+          python3 - <<'PY'
+          import urllib.request,urllib.error,ssl,socket
+          try:
+              with urllib.request.urlopen('https://api.telegram.org',timeout=15) as r:
+                  print('PYTHON_TELEGRAM_HTTPS',r.status)
+          except urllib.error.HTTPError as e:
+              print('PYTHON_TELEGRAM_HTTPS',e.code)
+          print('SSH_HOST_ED25519_PUBLIC_KEY')
+          from pathlib import Path
+          print(Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().strip())
+          PY
+          SH
+          printf 'PINNED_HOST_KEY\n'
+          cat "$RUNNER_TEMP/custos-known-hosts"
+      - name: Remove temporary private identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/custos-key"
