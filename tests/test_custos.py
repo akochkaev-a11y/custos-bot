@@ -177,5 +177,54 @@ class ArchiveTests(unittest.TestCase):
         self.assertIn('upload',calls[1])
 
 
+    def prepare_media_delivery(self):
+        self.pair()
+        self.bot.db.execute('DELETE FROM outbox')
+        m=message()
+        m['photo']=[{'file_id':'fid','file_unique_id':'unique'}]
+        self.bot.enqueue('media-test',message=m)
+        return m
+
+    def test_file_id_failure_downloads_and_uploads_bytes(self):
+        self.prepare_media_delivery()
+        uploads=[]
+        def send(method,**params):
+            if method == 'sendPhoto' and 'upload' not in params:
+                raise APIError(400)
+            if 'upload' in params:
+                uploads.append(Path(params['upload'][1]).read_bytes())
+            return True
+        self.api.call=send
+        self.bot.deliver_one()
+        self.assertEqual(uploads,[b'backup'])
+        self.assertEqual(self.bot.get('media_uploads'),'1')
+        self.assertEqual(list(self.bot.media.iterdir()),[])
+        self.assertEqual(self.bot.db.execute('SELECT done FROM outbox').fetchone()[0],1)
+
+    def test_temporary_download_error_keeps_media_queued(self):
+        self.prepare_media_delivery()
+        self.api.call=lambda *args,**kwargs: (_ for _ in ()).throw(APIError(400))
+        self.api.download=lambda *args: (_ for _ in ()).throw(APIError(0))
+        self.bot.deliver_one()
+        self.assertEqual(self.bot.db.execute('SELECT done,attempts FROM outbox').fetchone(),(0,1))
+        self.assertEqual(list(self.bot.media.iterdir()),[])
+
+    def test_permanent_download_error_reports_failure_without_claiming_saved(self):
+        self.prepare_media_delivery()
+        notices=[]
+        def send(method,**params):
+            if method == 'sendPhoto':
+                raise APIError(400)
+            notices.append(params['text'])
+            return True
+        self.api.call=send
+        self.api.download=lambda *args: (_ for _ in ()).throw(APIError(404))
+        self.bot.deliver_one()
+        self.assertEqual(len(notices),1)
+        self.assertIn('код 404',notices[0])
+        self.assertEqual(self.bot.get('media_uploads'),'0')
+        self.assertEqual(list(self.bot.media.iterdir()),[])
+
+
 if __name__=='__main__':
     unittest.main()
