@@ -84,14 +84,19 @@ jobs:
           assert owner and bot.member(owner)
           assert bot.db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('participants','invitations','connection_users')").fetchone()[0]==3
           print('PARTICIPANT_SCHEMA_OK')
+          import inspect
+          registration=inspect.getsource(Custos.private)
+          assert '/accept' not in registration
+          assert 'Копии доступны тебе и администратору.' in registration
+          print('SHORT_REGISTRATION_READY')
           if bot.get('friends_onboarding_created')!='1':
               profile=bot.api.call('getChat',chat_id=owner)
               with bot.db:
                   bot.enqueue('friends-v03-info',
                       'Custos обновлён: друзья подключаются по одноразовым приглашениям. '
                       'Каждый видит только свои копии, ты получаешь копии всех подключённых участников. '
-                      'Друг сначала подтверждает передачу копий тебе командой /accept, '
-                      'затем подключает бота в «Автоматизации чатов». '
+                      'При открытии приглашения друг видит: «Копии доступны тебе и администратору». '
+                      'Затем подключает бота в «Автоматизации чатов». '
                       '/stop отключает сбор для участника. /invite выдаёт следующее приглашение. '
                       'Если в BotFather включено ограничение подключения «только владелец», '
                       'разреши подключение другим пользователям в настройках Secretary Mode.',
