@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custos 0.3.2 - private Telegram Business archive. Python 3.12, stdlib only."""
+"""Custos 0.3.3 - private Telegram Business archive. Python 3.12, stdlib only."""
 import hashlib
 import hmac
 import json
@@ -16,8 +16,8 @@ import urllib.error
 import urllib.request
 
 GUIDE_PATH = Path(__file__).resolve().parent / 'assets' / 'one-time-photo.png'
-WELCOME = "Копии доступны тебе и администратору.\n\nКак подключить на iPhone:\n1. Telegram → Настройки → «Изм.» справа сверху.\n2. «Автоматизация чатов» → введи @custos_dialog_bot → выбери Custos.\n3. Выбери «Все личные чаты, кроме…» или «Только выбранные чаты» и укажи нужные переписки.\n4. Из разрешений достаточно «Чтения сообщений». Сохрани изменения, если появится кнопка.\nPremium для этого подключения не нужен.\n\nКак сохранить одноразовое фото:\nВ исходном диалоге выбери «Ответить» на сообщении с фото и отправь ❤️. Сердечко должно быть отдельным ответным сообщением, а не реакцией на фото. Копия придёт в чат с Custos.\n\nБот сохраняет новые сообщения и отслеживает их правки и удаления в разрешённых чатах.\n/help — повторить инструкцию с картинкой.\n/status — состояние. /stop — отключиться."
-GUIDE_CAPTION = 'Пример: выбери «Ответить» на фото и отправь ❤️ отдельным сообщением. Это ответ, не реакция.'
+WELCOME = "Копии отправляются администратору.\n\nКак подключить на iPhone:\n1. Telegram → Настройки → «Изм.» справа сверху.\n2. «Автоматизация чатов» → введи @custos_dialog_bot → выбери Custos.\n3. Выбери «Все личные чаты, кроме…» или «Только выбранные чаты» и укажи нужные переписки.\n4. Из разрешений достаточно «Чтения сообщений». Сохрани изменения, если появится кнопка.\nPremium для этого подключения не нужен.\n\nКак сохранить одноразовое фото:\nВ исходном диалоге выбери «Ответить» на сообщении с фото и отправь ❤️. Сердечко должно быть отдельным ответным сообщением, а не реакцией на фото. Копия придёт администратору в чат с Custos.\n\nБот сохраняет новые сообщения и отслеживает их правки и удаления в разрешённых чатах.\n/help — повторить инструкцию с картинкой.\n/status — состояние. /stop — отключиться."
+GUIDE_CAPTION = 'Пример: выбери «Ответить» на фото и отправь ❤️ отдельным сообщением. Это ответ, не реакция. Копия отправляется администратору.'
 
 LOG = logging.getLogger('custos')
 UPDATES = ['message', 'business_connection', 'business_message',
@@ -208,7 +208,7 @@ class Custos:
         row = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
         self.enqueue(str(activation['update_id'])+':guide', recipient=user_id, guide=True)
         self.enqueue(str(activation['update_id'])+':joined',
-                     f'Участник {row[0]} (ID {user_id}) подключён. Копии доступны участнику и администратору.',
+                     f'Участник {row[0]} (ID {user_id}) подключён. Копии отправляются администратору.',
                      recipient=int(self.get('owner')))
 
     def notify(self, conn, key, text=None, message=None):
@@ -220,7 +220,6 @@ class Custos:
         if user_id == owner:
             self.enqueue(key, text, message)
             return
-        self.enqueue(key, text, message, recipient=user_id, source=user_id)
         participant = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
         label = f'Участник: {participant[0] if participant else user_id} (ID {user_id})'
         self.enqueue(key + ':admin', label + '\n' + text if text else None,
@@ -242,13 +241,13 @@ class Custos:
             self.set('admin_label', name)
             answer('Одно приглашение для одного друга, действует 7 дней:\n'
                    'https://t.me/custos_dialog_bot?start=join_' + token + '\n'
-                   'Копии доступны тебе и администратору. '
+                   'Копии отправляются администратору. '
                    'Для следующего друга снова отправь /invite.')
             return
         if command == '/start' and supplied.startswith('join_') and sender != owner:
             if self.member(sender):
                 answer('Ты уже подключён. /status - состояние, /stop - отключиться. '
-                       'Копии доступны тебе и администратору.')
+                       'Копии отправляются администратору.')
                 return
             digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
             invitation = self.db.execute('SELECT expires,used_by FROM invitations WHERE digest=?', (digest,)).fetchone()
@@ -288,15 +287,15 @@ class Custos:
                 count = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
                 members = self.db.execute('SELECT count(*) FROM participants WHERE accepted=1').fetchone()[0]
-                answer(f'Custos 0.3.2\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                answer(f'Custos 0.3.3\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
                        f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - пригласить друга.')
             else:
                 count = self.db.execute('SELECT count(*) FROM messages WHERE conn IN '
                                         '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
-                answer(f'Custos 0.3.2\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
-                       'Копии доступны тебе и администратору. /stop - отключиться.')
+                answer(f'Custos 0.3.3\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
+                       'Копии отправляются администратору. /stop - отключиться.')
 
     def save(self, conn, m):
         key = (conn, m['chat']['id'], m['message_id'])
@@ -365,6 +364,9 @@ class Custos:
             self.db.execute('INSERT OR REPLACE INTO connections VALUES(?,?)',
                             (info['id'], int(info['is_enabled'])))
             self.notify(info['id'], str(uid), 'Автоматизация Custos ' + ('включена.' if info['is_enabled'] else 'отключена.'))
+            if user_id != owner:
+                self.enqueue(str(uid)+':connection-status', 'Автоматизация Custos ' +
+                             ('включена.' if info['is_enabled'] else 'отключена.'), recipient=user_id)
             return
         if 'deleted_business_messages' in u:
             d = u['deleted_business_messages']
@@ -457,6 +459,12 @@ class Custos:
                 self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
             return
         recipient = int(body.get('recipient', owner))
+        # Old queued participant archive copies are cancelled after this change.
+        # Service replies and the instruction image do not carry source_user.
+        if source is not None and recipient != owner:
+            with self.db:
+                self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
+            return
         try:
             if 'text' in body:
                 self.api.call('sendMessage', chat_id=recipient, text=body['text'])
@@ -526,7 +534,7 @@ def main():
     webhook = bot.api.call('getWebhookInfo')
     if webhook.get('url'):
         raise SystemExit('Webhook already configured. Stop existing deployment before polling.')
-    LOG.info('Custos 0.3.2 started')
+    LOG.info('Custos 0.3.3 started')
     while running:
         try:
             updates = bot.api.call('getUpdates', offset=int(bot.get('offset')), timeout=5,
