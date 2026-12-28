@@ -67,47 +67,8 @@ jobs:
                   ('OUTBOX_PENDING','SELECT count(*) FROM outbox WHERE done=0'),
                   ('OUTBOX_DELIVERED','SELECT count(*) FROM outbox WHERE done=1')]:
                   print(label,db.execute(query).fetchone()[0])
-              from custos import attachment
-              media_rows=db.execute('SELECT body FROM outbox WHERE body LIKE ? ORDER BY rowid DESC LIMIT 20', ('%"message"%',)).fetchall()
-              seen=set()
-              class ProbeAPI(API):
-                  def call(self, method, **params):
-                      import urllib.request,urllib.error
-                      req=urllib.request.Request(self.base+method,data=json.dumps(params).encode(),headers={'Content-Type':'application/json'})
-                      try:
-                          with urllib.request.urlopen(req,timeout=20) as response:
-                              result=json.load(response)
-                      except urllib.error.HTTPError as error:
-                          result=json.load(error)
-                      if not result.get('ok'):
-                          desc=result.get('description','').lower()
-                          category=next((label for phrase,label in [
-                              ('file reference','FILE_REFERENCE'),
-                              ('file_id','FILE_ID'),
-                              ('file identifier','FILE_IDENTIFIER'),
-                              ('too big','TOO_BIG'),
-                              ('not found','NOT_FOUND'),
-                              ('self-destruct','SELF_DESTRUCT'),
-                              ('protected','PROTECTED'),
-                              ('expired','EXPIRED'),
-                              ('wrong file','WRONG_FILE')] if phrase in desc),'OTHER')
-                          print('MEDIA_PROBE_ERROR',method,result.get('error_code',0),category)
-                          raise APIError(result.get('error_code',0))
-                      return result['result']
-              probe=ProbeAPI(config['token'])
-              for media_row in media_rows:
-                  payload=json.loads(media_row[0])['message']
-                  kind,item=attachment(payload)
-                  if not kind or item['file_id'] in seen:
-                      continue
-                  seen.add(item['file_id'])
-                  try:
-                      info=probe.call('getFile',file_id=item['file_id'])
-                      print('MEDIA_GETFILE_OK',kind,'PATH_AVAILABLE',bool(info.get('file_path')))
-                  except APIError:
-                      pass
-                  if len(seen)>=3:
-                      break
+              uploads=db.execute("SELECT value FROM meta WHERE key='media_uploads'").fetchone()
+              print('MEDIA_UPLOADS',int(uploads[0]) if uploads else 0)
               print('SQLITE_CHECK',db.execute('PRAGMA quick_check').fetchone()[0])
           print('CONFIG_MODE',oct(stat.S_IMODE(config_path.stat().st_mode)))
           PY
