@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custos 0.3.3 - private Telegram Business archive. Python 3.12, stdlib only."""
+"""Custos 0.3.4 - private Telegram Business archive. Python 3.12, stdlib only."""
 import hashlib
 import hmac
 import json
@@ -16,8 +16,8 @@ import urllib.error
 import urllib.request
 
 GUIDE_PATH = Path(__file__).resolve().parent / 'assets' / 'one-time-photo.png'
-WELCOME = "Копии отправляются администратору.\n\nКак подключить на iPhone:\n1. Telegram → Настройки → «Изм.» справа сверху.\n2. «Автоматизация чатов» → введи @custos_dialog_bot → выбери Custos.\n3. Выбери «Все личные чаты, кроме…» или «Только выбранные чаты» и укажи нужные переписки.\n4. Из разрешений достаточно «Чтения сообщений». Сохрани изменения, если появится кнопка.\nPremium для этого подключения не нужен.\n\nКак сохранить одноразовое фото:\nВ исходном диалоге выбери «Ответить» на сообщении с фото и отправь ❤️. Сердечко должно быть отдельным ответным сообщением, а не реакцией на фото. Копия придёт администратору в чат с Custos.\n\nБот сохраняет новые сообщения и отслеживает их правки и удаления в разрешённых чатах.\n/help — повторить инструкцию с картинкой.\n/status — состояние. /stop — отключиться."
-GUIDE_CAPTION = 'Пример: выбери «Ответить» на фото и отправь ❤️ отдельным сообщением. Это ответ, не реакция. Копия отправляется администратору.'
+WELCOME = "Администратор получает копии разрешённой переписки. Тебе приходят только правки и удаления сообщений собеседников и фото по твоему ответу.\n\nКак подключить на iPhone:\n1. Telegram → Настройки → «Изм.» справа сверху.\n2. «Автоматизация чатов» → введи @custos_dialog_bot → выбери Custos.\n3. Выбери «Все личные чаты, кроме…» или «Только выбранные чаты» и укажи нужные переписки.\n4. Из разрешений достаточно «Чтения сообщений». Сохрани изменения, если появится кнопка.\nPremium для этого подключения не нужен.\n\nКак сохранить одноразовое фото:\nВ исходном диалоге выбери «Ответить» на сообщении с фото и отправь ❤️. Сердечко должно быть отдельным ответным сообщением, а не реакцией на фото. Копия придёт тебе и администратору в чат с Custos.\n\nБот сохраняет новые сообщения и отслеживает их правки и удаления в разрешённых чатах.\n/help — повторить инструкцию с картинкой.\n/status — состояние. /stop — отключиться."
+GUIDE_CAPTION = 'Пример: выбери «Ответить» на фото и отправь ❤️ отдельным сообщением. Это ответ, не реакция. Копия приходит тебе и администратору.'
 
 LOG = logging.getLogger('custos')
 UPDATES = ['message', 'business_connection', 'business_message',
@@ -172,10 +172,12 @@ class Custos:
         row = self.db.execute('SELECT accepted FROM participants WHERE user_id=?', (user_id,)).fetchone()
         return bool(row and row[0])
 
-    def enqueue(self, key, text=None, message=None, recipient=None, source=None, activation=None, guide=False):
+    def enqueue(self, key, text=None, message=None, recipient=None, source=None, activation=None, guide=False, participant_event=False):
         target = {} if recipient is None else {'recipient': recipient}
         if source is not None:
             target['source_user'] = source
+        if participant_event:
+            target['participant_event'] = True
         if activation is not None:
             target['activation'] = activation
         if recipient is not None:
@@ -208,10 +210,15 @@ class Custos:
         row = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
         self.enqueue(str(activation['update_id'])+':guide', recipient=user_id, guide=True)
         self.enqueue(str(activation['update_id'])+':joined',
-                     f'Участник {row[0]} (ID {user_id}) подключён. Копии отправляются администратору.',
+                     f'Участник {row[0]} (ID {user_id}) подключён. Администратор получает копии разрешённой переписки.',
                      recipient=int(self.get('owner')))
 
-    def notify(self, conn, key, text=None, message=None):
+    def from_interlocutor(self, conn, message):
+        account = self.db.execute('SELECT user_id FROM connection_users WHERE conn=?', (conn,)).fetchone()
+        sender = (message or {}).get('from', {}).get('id')
+        return bool(account and sender is not None and sender != account[0])
+
+    def notify(self, conn, key, text=None, message=None, participant_event=False):
         row = self.db.execute('SELECT user_id FROM connection_users WHERE conn=?', (conn,)).fetchone()
         if not row or not self.member(row[0]):
             return
@@ -220,6 +227,8 @@ class Custos:
         if user_id == owner:
             self.enqueue(key, text, message)
             return
+        if participant_event:
+            self.enqueue(key, text, message, recipient=user_id, source=user_id, participant_event=True)
         participant = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
         label = f'Участник: {participant[0] if participant else user_id} (ID {user_id})'
         self.enqueue(key + ':admin', label + '\n' + text if text else None,
@@ -241,13 +250,13 @@ class Custos:
             self.set('admin_label', name)
             answer('Одно приглашение для одного друга, действует 7 дней:\n'
                    'https://t.me/custos_dialog_bot?start=join_' + token + '\n'
-                   'Копии отправляются администратору. '
+                   'Администратор получает копии разрешённой переписки. '
                    'Для следующего друга снова отправь /invite.')
             return
         if command == '/start' and supplied.startswith('join_') and sender != owner:
             if self.member(sender):
                 answer('Ты уже подключён. /status - состояние, /stop - отключиться. '
-                       'Копии отправляются администратору.')
+                       'Администратор получает копии разрешённой переписки.')
                 return
             digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
             invitation = self.db.execute('SELECT expires,used_by FROM invitations WHERE digest=?', (digest,)).fetchone()
@@ -287,15 +296,15 @@ class Custos:
                 count = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
                 members = self.db.execute('SELECT count(*) FROM participants WHERE accepted=1').fetchone()[0]
-                answer(f'Custos 0.3.3\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                answer(f'Custos 0.3.4\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
                        f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - пригласить друга.')
             else:
                 count = self.db.execute('SELECT count(*) FROM messages WHERE conn IN '
                                         '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
-                answer(f'Custos 0.3.3\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
-                       'Копии отправляются администратору. /stop - отключиться.')
+                answer(f'Custos 0.3.4\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
+                       'Администратор получает копии разрешённой переписки. /stop - отключиться.')
 
     def save(self, conn, m):
         key = (conn, m['chat']['id'], m['message_id'])
@@ -378,7 +387,8 @@ class Custos:
                                       (conn,d['chat']['id'],mid)).fetchone()
                 m = json.loads(row[0]) if row else None
                 self.notify(conn, f'{uid}:{mid}', 'Удалено сообщение\n' + (describe(m) if m else
-                             f'Чат: {d["chat"]["id"]} | Сообщение: {mid}\nКопия отсутствует: бот не успел его сохранить.'), m)
+                             f'Чат: {d["chat"]["id"]} | Сообщение: {mid}\nКопия отсутствует: бот не успел его сохранить.'), m,
+                             participant_event=self.from_interlocutor(conn,m))
             return
         edited = 'edited_business_message' in u
         m = u.get('edited_business_message') or u.get('business_message')
@@ -395,9 +405,10 @@ class Custos:
             self.notify(conn, str(uid)+':original', 'Сохранено сообщение\n' + describe(m), m)
         if edited and (not old or signature(old) != signature(m)):
             self.notify(conn, str(uid), 'Изменено сообщение\nБыло:\n' +
-                         (describe(old) if old else 'Исходная версия отсутствует') + '\n\nСтало:\n' + describe(m), old)
+                         (describe(old) if old else 'Исходная версия отсутствует') + '\n\nСтало:\n' + describe(m), old,
+                         participant_event=self.from_interlocutor(conn,m))
             if attachment(m)[0]:
-                self.notify(conn, str(uid)+':new', message=m)
+                self.notify(conn, str(uid)+':new', message=m, participant_event=self.from_interlocutor(conn,m))
         reply = m.get('reply_to_message')
         account = self.db.execute('SELECT user_id FROM connection_users WHERE conn=?', (conn,)).fetchone()[0]
         if not edited and m.get('from',{}).get('id') == account and reply:
@@ -408,7 +419,8 @@ class Custos:
                 self.save(conn,reply)
             kind, _ = attachment(reply)
             self.notify(conn, str(uid)+':reply', 'Копия по твоему ответу\n' + describe(reply) +
-                         ('' if kind else '\nTelegram не передал доступное вложение.'), reply)
+                         ('' if kind else '\nTelegram не передал доступное вложение.'), reply,
+                         participant_event=self.from_interlocutor(conn,reply))
 
     def download_one(self):
         # Local backups expire after 7 days; metadata and Telegram file_id remain.
@@ -459,9 +471,9 @@ class Custos:
                 self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
             return
         recipient = int(body.get('recipient', owner))
-        # Old queued participant archive copies are cancelled after this change.
-        # Service replies and the instruction image do not carry source_user.
-        if source is not None and recipient != owner:
+        # Only explicitly selected events may reach their own participant.
+        # Old ordinary-copy entries and cross-participant deliveries are cancelled.
+        if source is not None and recipient != owner and (recipient != source or not body.get('participant_event')):
             with self.db:
                 self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
             return
@@ -534,7 +546,7 @@ def main():
     webhook = bot.api.call('getWebhookInfo')
     if webhook.get('url'):
         raise SystemExit('Webhook already configured. Stop existing deployment before polling.')
-    LOG.info('Custos 0.3.3 started')
+    LOG.info('Custos 0.3.4 started')
     while running:
         try:
             updates = bot.api.call('getUpdates', offset=int(bot.get('offset')), timeout=5,
