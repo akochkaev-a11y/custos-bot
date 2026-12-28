@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custos 0.3.4 - private Telegram Business archive. Python 3.12, stdlib only."""
+"""Custos 0.3.5 - private Telegram Business archive. Python 3.12, stdlib only."""
 import hashlib
 import hmac
 import json
@@ -194,12 +194,27 @@ class Custos:
             self.db.execute('INSERT OR IGNORE INTO outbox(key,body) VALUES(?,?)',
                             (key + ':media', json.dumps({**target, 'message': message})))
 
+    def shared_invite(self, rotate=False):
+        token = self.get('shared_invite_token', '')
+        if rotate or not token:
+            token = secrets.token_urlsafe(24)
+            self.set('shared_invite_token', token)
+        return token
+
+    def is_shared_invite(self, digest):
+        token = self.get('shared_invite_token', '')
+        return bool(token and hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), digest))
+
     def activation_pending(self, activation):
         user_id, digest = activation['user_id'], activation['digest']
-        row = self.db.execute('SELECT p.accepted,p.pending_hash,i.expires,i.used_by '
-                              'FROM participants p JOIN invitations i ON i.digest=? WHERE p.user_id=?',
-                              (digest,user_id)).fetchone()
-        return bool(row and not row[0] and row[1]==digest and row[2]>time.time() and row[3]==user_id)
+        participant = self.db.execute('SELECT accepted,pending_hash FROM participants WHERE user_id=?',
+                                      (user_id,)).fetchone()
+        if not participant or participant[0] or participant[1] != digest:
+            return False
+        if self.is_shared_invite(digest):
+            return True
+        invitation = self.db.execute('SELECT expires,used_by FROM invitations WHERE digest=?', (digest,)).fetchone()
+        return bool(invitation and invitation[0]>time.time() and invitation[1]==user_id)
 
     def activate(self, activation):
         if not self.activation_pending(activation):
@@ -243,15 +258,16 @@ class Custos:
         name = ' '.join(filter(None, [m['from'].get('first_name'), m['from'].get('last_name')])) or str(sender)
         def answer(value):
             self.enqueue(str(uid), value, recipient=sender)
-        if sender == owner and command == '/invite':
-            token = secrets.token_urlsafe(24)
-            digest = hashlib.sha256(token.encode()).hexdigest()
-            self.db.execute('INSERT INTO invitations VALUES(?,?,NULL)', (digest, time.time()+7*86400))
+        if sender == owner and command in ('/invite', '/invite_reset'):
+            token = self.shared_invite(rotate=command == '/invite_reset')
             self.set('admin_label', name)
-            answer('Одно приглашение для одного друга, действует 7 дней:\n'
+            answer('Многоразовая ссылка без срока действия:\n'
                    'https://t.me/custos_dialog_bot?start=join_' + token + '\n'
-                   'Администратор получает копии разрешённой переписки. '
-                   'Для следующего друга снова отправь /invite.')
+                   'Её можно пересылать: каждый новый человек подключается по той же ссылке. '
+                   'Администратор получает копии разрешённой переписки.\n'
+                   '/invite — показать эту же ссылку.\n'
+                   '/invite_reset — заменить ссылку; старая перестанет принимать новых участников. '
+                   'Уже подключённые продолжат работать.')
             return
         if command == '/start' and supplied.startswith('join_') and sender != owner:
             if self.member(sender):
@@ -259,16 +275,19 @@ class Custos:
                        'Администратор получает копии разрешённой переписки.')
                 return
             digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
-            invitation = self.db.execute('SELECT expires,used_by FROM invitations WHERE digest=?', (digest,)).fetchone()
-            pending = self.db.execute('SELECT pending_hash FROM participants WHERE user_id=?', (sender,)).fetchone()
-            reserved_for_sender = bool(invitation and invitation[1]==sender and pending and pending[0]==digest)
-            if not invitation or invitation[0] <= time.time() or (invitation[1] is not None and not reserved_for_sender):
-                answer('Приглашение недействительно, истекло или уже использовано. Запроси новое у администратора.')
-                return
+            shared = self.is_shared_invite(digest)
+            if not shared:
+                invitation = self.db.execute('SELECT expires,used_by FROM invitations WHERE digest=?', (digest,)).fetchone()
+                pending = self.db.execute('SELECT pending_hash FROM participants WHERE user_id=?', (sender,)).fetchone()
+                reserved_for_sender = bool(invitation and invitation[1]==sender and pending and pending[0]==digest)
+                if not invitation or invitation[0] <= time.time() or (invitation[1] is not None and not reserved_for_sender):
+                    answer('Приглашение недействительно, истекло или уже использовано. Запроси ссылку у администратора.')
+                    return
             self.db.execute('INSERT INTO participants(user_id,name,pending_hash) VALUES(?,?,?) '
                             'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,pending_hash=excluded.pending_hash',
                             (sender, name, digest))
-            self.db.execute('UPDATE invitations SET used_by=? WHERE digest=?', (sender, digest))
+            if not shared:
+                self.db.execute('UPDATE invitations SET used_by=? WHERE digest=?', (sender, digest))
             self.enqueue(str(uid), WELCOME, recipient=sender,
                          activation={'user_id':sender,'digest':digest,'update_id':uid})
             return
@@ -283,7 +302,7 @@ class Custos:
                     self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
             answer('Сбор и передача новых копий остановлены. Уже отправленные копии остаются у получателей. '
                    'Также отключи Custos в «Автоматизации чатов» Telegram. '
-                   'Для повторного подключения нужно новое приглашение.')
+                   'Для повторного подключения снова открой действующую ссылку-приглашение и подключи бота в Telegram.')
             return
         if not self.member(sender):
             answer('Custos доступен по приглашению администратора.')
@@ -296,14 +315,14 @@ class Custos:
                 count = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
                 members = self.db.execute('SELECT count(*) FROM participants WHERE accepted=1').fetchone()[0]
-                answer(f'Custos 0.3.4\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
-                       f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - пригласить друга.')
+                answer(f'Custos 0.3.5\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                       f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - общая ссылка. /invite_reset - заменить ссылку.')
             else:
                 count = self.db.execute('SELECT count(*) FROM messages WHERE conn IN '
                                         '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
-                answer(f'Custos 0.3.4\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
+                answer(f'Custos 0.3.5\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
                        'Администратор получает копии разрешённой переписки. /stop - отключиться.')
 
     def save(self, conn, m):
@@ -546,7 +565,7 @@ def main():
     webhook = bot.api.call('getWebhookInfo')
     if webhook.get('url'):
         raise SystemExit('Webhook already configured. Stop existing deployment before polling.')
-    LOG.info('Custos 0.3.4 started')
+    LOG.info('Custos 0.3.5 started')
     while running:
         try:
             updates = bot.api.call('getUpdates', offset=int(bot.get('offset')), timeout=5,
