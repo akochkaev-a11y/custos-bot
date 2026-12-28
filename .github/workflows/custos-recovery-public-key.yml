@@ -1,0 +1,42 @@
+name: Custos recovery public SSH key
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-recovery-public-key.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-key:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Derive public half of existing deployment key
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re,subprocess,tempfile
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          if not raw:
+              raise SystemExit('Existing deployment SSH key is missing')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing key format is invalid')
+          normalized='-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n'
+          with tempfile.TemporaryDirectory() as directory:
+              path=pathlib.Path(directory)/'key'
+              path.write_text(normalized)
+              path.chmod(0o600)
+              result=subprocess.run(['ssh-keygen','-y','-f',str(path)],capture_output=True,text=True)
+              if result.returncode:
+                  raise SystemExit('Could not derive the existing public key')
+              public=result.stdout.strip()
+              if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]+(?: .*)?',public):
+                  raise SystemExit('Unexpected public key type')
+              print('PUBLIC_SSH_KEY='+public)
+          PY
