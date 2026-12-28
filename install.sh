@@ -10,6 +10,9 @@ python3 -m unittest discover -s tests -v
 id custos >/dev/null 2>&1 || useradd --system --home /var/lib/custos --shell /usr/sbin/nologin custos
 install -d -m 750 -o root -g custos /etc/custos
 install -d -m 755 /opt/custos
+install -d -m 755 /opt/custos/assets
+base64 --decode assets/one-time-photo.png.b64 > /opt/custos/assets/one-time-photo.png
+chmod 644 /opt/custos/assets/one-time-photo.png
 install -m 644 custos.py /opt/custos/custos.py
 install -m 644 deploy/custos.service /etc/systemd/system/custos.service
 if [[ ! -f /etc/custos/config.json ]]; then
