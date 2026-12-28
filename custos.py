@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custos 0.3 - private Telegram Business archive. Python 3.12, stdlib only."""
+"""Custos 0.3.1 - private Telegram Business archive. Python 3.12, stdlib only."""
 import hashlib
 import hmac
 import json
@@ -168,10 +168,12 @@ class Custos:
         row = self.db.execute('SELECT accepted FROM participants WHERE user_id=?', (user_id,)).fetchone()
         return bool(row and row[0])
 
-    def enqueue(self, key, text=None, message=None, recipient=None, source=None):
+    def enqueue(self, key, text=None, message=None, recipient=None, source=None, activation=None):
         target = {} if recipient is None else {'recipient': recipient}
         if source is not None:
             target['source_user'] = source
+        if activation is not None:
+            target['activation'] = activation
         if recipient is not None:
             key += f':to:{recipient}'
         if text:
@@ -182,6 +184,24 @@ class Custos:
         if message and attachment(message)[0]:
             self.db.execute('INSERT OR IGNORE INTO outbox(key,body) VALUES(?,?)',
                             (key + ':media', json.dumps({**target, 'message': message})))
+
+    def activation_pending(self, activation):
+        user_id, digest = activation['user_id'], activation['digest']
+        row = self.db.execute('SELECT p.accepted,p.pending_hash,i.expires,i.used_by '
+                              'FROM participants p JOIN invitations i ON i.digest=? WHERE p.user_id=?',
+                              (digest,user_id)).fetchone()
+        return bool(row and not row[0] and row[1]==digest and row[2]>time.time() and row[3]==user_id)
+
+    def activate(self, activation):
+        if not self.activation_pending(activation):
+            return
+        user_id = activation['user_id']
+        self.db.execute('UPDATE participants SET accepted=1,pending_hash=NULL,consent_at=?,paused_at=NULL,consent_update=? '
+                        'WHERE user_id=?', (time.time(),max(activation['update_id'],int(self.get('offset'))-1),user_id))
+        row = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
+        self.enqueue(str(activation['update_id'])+':joined',
+                     f'Участник {row[0]} (ID {user_id}) подключён. Копии доступны участнику и администратору.',
+                     recipient=int(self.get('owner')))
 
     def notify(self, conn, key, text=None, message=None):
         row = self.db.execute('SELECT user_id FROM connection_users WHERE conn=?', (conn,)).fetchone()
@@ -214,48 +234,32 @@ class Custos:
             self.set('admin_label', name)
             answer('Одно приглашение для одного друга, действует 7 дней:\n'
                    'https://t.me/custos_dialog_bot?start=join_' + token + '\n'
-                   'До подтверждения бот объяснит, что копии доступны также тебе. '
+                   'Копии доступны тебе и администратору. '
                    'Для следующего друга снова отправь /invite.')
             return
         if command == '/start' and supplied.startswith('join_') and sender != owner:
             if self.member(sender):
                 answer('Ты уже подключён. /status - состояние, /stop - отключиться. '
-                       'Копии доступны также администратору.')
+                       'Копии доступны тебе и администратору.')
                 return
             digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
             invitation = self.db.execute('SELECT expires,used_by FROM invitations WHERE digest=?', (digest,)).fetchone()
-            if not invitation or invitation[0] <= time.time() or invitation[1] is not None:
+            pending = self.db.execute('SELECT pending_hash FROM participants WHERE user_id=?', (sender,)).fetchone()
+            reserved_for_sender = bool(invitation and invitation[1]==sender and pending and pending[0]==digest)
+            if not invitation or invitation[0] <= time.time() or (invitation[1] is not None and not reserved_for_sender):
                 answer('Приглашение недействительно, истекло или уже использовано. Запроси новое у администратора.')
                 return
             self.db.execute('INSERT INTO participants(user_id,name,pending_hash) VALUES(?,?,?) '
                             'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,pending_hash=excluded.pending_hash',
                             (sender, name, digest))
-            answer('Перед подключением: Custos будет сохранять новые сообщения, фото, правки и удаления '
-                   'из личных чатов, которые ты разрешишь в настройках Telegram. '
-                   'Твои копии будут приходить тебе И администратору: '
-                   f'{self.get("admin_label", "владелец Custos")} (Telegram ID {owner}). '
-                   'Другие участники твои копии не получают.\n'
-                   'Если согласен на такую передачу, отправь /accept. Пока ты не подтвердил, '
-                   'бот не сохраняет твою переписку. Для отказа или остановки - /stop.')
-            return
-        if command == '/accept' and sender != owner:
-            participant = self.db.execute('SELECT pending_hash FROM participants WHERE user_id=?', (sender,)).fetchone()
-            digest = participant[0] if participant else None
-            changed = self.db.execute('UPDATE invitations SET used_by=? WHERE digest=? AND used_by IS NULL AND expires>?',
-                                      (sender, digest, time.time())).rowcount
-            if not changed:
-                answer('Нет действующего приглашения. Открой новую ссылку администратора.')
-                return
-            self.db.execute('UPDATE participants SET accepted=1,pending_hash=NULL,consent_at=?,paused_at=NULL,consent_update=? '
-                            'WHERE user_id=?', (time.time(), uid, sender))
-            answer('Подключение подтверждено. Копии твоих разрешённых чатов доступны тебе и администратору.\n'
-                   'Теперь в Telegram открой Настройки → Автоматизация чатов, выбери @custos_dialog_bot '
-                   'и нужные личные чаты. Достаточно чтения сообщений. '
-                   'Для копии одноразового фото ответь на него в исходном чате.\n'
-                   '/status - состояние. /stop - прекратить сбор и передачу новых копий. '
-                   'Уже отправленные копии остаются у получателей.')
-            self.enqueue(str(uid)+':joined', f'Участник {name} (ID {sender}) подтвердил получение копий '
-                         'с передачей администратору.', recipient=owner)
+            self.db.execute('UPDATE invitations SET used_by=? WHERE digest=?', (sender, digest))
+            self.enqueue(str(uid),
+                         'Копии доступны тебе и администратору.\n'
+                         'Подключи @custos_dialog_bot в настройках Telegram → Автоматизация чатов '
+                         'и выбери доступные личные чаты. Достаточно чтения сообщений. '
+                         'Для копии одноразового фото ответь на него в исходном чате.\n'
+                         '/status - состояние. /stop - отключиться.',
+                         recipient=sender, activation={'user_id':sender,'digest':digest,'update_id':uid})
             return
         if command == '/stop' and sender != owner:
             self.db.execute('UPDATE participants SET accepted=0,pending_hash=NULL,paused_at=? WHERE user_id=?',
@@ -263,11 +267,12 @@ class Custos:
             self.db.execute('UPDATE connections SET enabled=0 WHERE id IN '
                             '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,))
             for key, raw in self.db.execute('SELECT key,body FROM outbox WHERE done=0').fetchall():
-                if json.loads(raw).get('source_user') == sender:
+                payload = json.loads(raw)
+                if payload.get('source_user') == sender or payload.get('activation', {}).get('user_id') == sender:
                     self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
             answer('Сбор и передача новых копий остановлены. Уже отправленные копии остаются у получателей. '
                    'Также отключи Custos в «Автоматизации чатов» Telegram. '
-                   'Для повторного подключения нужно новое приглашение и подтверждение.')
+                   'Для повторного подключения нужно новое приглашение.')
             return
         if not self.member(sender):
             answer('Custos доступен по приглашению администратора.')
@@ -276,22 +281,22 @@ class Custos:
             answer('Custos подключён. Отслеживаю новые сообщения в разрешённых чатах. '
                    'Копии новых сообщений, удаления и правки отправляю сюда. '
                    + ('/invite - пригласить друга. ' if sender == owner else
-                      'Копии доступны также администратору. /stop - отключиться. ')
+                      'Копии доступны тебе и администратору. /stop - отключиться. ')
                    + '/status - состояние. Ответ на сообщение в выбранном чате - запрос копии доступного вложения.')
         elif command == '/status':
             if sender == owner:
                 count = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
                 members = self.db.execute('SELECT count(*) FROM participants WHERE accepted=1').fetchone()[0]
-                answer(f'Custos 0.3\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                answer(f'Custos 0.3.1\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
                        f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - пригласить друга.')
             else:
                 count = self.db.execute('SELECT count(*) FROM messages WHERE conn IN '
                                         '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
-                answer(f'Custos 0.3\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
-                       'Копии доступны также администратору. /stop - отключиться.')
+                answer(f'Custos 0.3.1\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
+                       'Копии доступны тебе и администратору. /stop - отключиться.')
 
     def save(self, conn, m):
         key = (conn, m['chat']['id'], m['message_id'])
@@ -441,6 +446,11 @@ class Custos:
             return
         key, raw, attempts = row
         body = json.loads(raw)
+        activation = body.get('activation')
+        if activation and not self.activation_pending(activation):
+            with self.db:
+                self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
+            return
         source = body.get('source_user')
         if source is not None and not self.member(source):
             with self.db:
@@ -485,6 +495,8 @@ class Custos:
                                           'или отправке файла либо превышен лимит размера/места '
                                           f'(код {download_error.code}).')
             with self.db:
+                if activation:
+                    self.activate(activation)
                 self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
         except APIError as e:
             delay = max(e.delay, min(3600, 2**min(attempts+1,11)))
@@ -512,7 +524,7 @@ def main():
     webhook = bot.api.call('getWebhookInfo')
     if webhook.get('url'):
         raise SystemExit('Webhook already configured. Stop existing deployment before polling.')
-    LOG.info('Custos 0.3 started')
+    LOG.info('Custos 0.3.1 started')
     while running:
         try:
             updates = bot.api.call('getUpdates', offset=int(bot.get('offset')), timeout=5,
