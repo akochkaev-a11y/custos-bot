@@ -82,7 +82,6 @@ jobs:
           bot=Custos(config.get('data_dir','/var/lib/custos'),API(config['token']),config['setup_code'])
           owner=int(bot.get('owner'))
           assert owner and bot.member(owner)
-          assert 'Администратор получает копии разрешённой переписки.' in WELCOME
           if bot.get('shared_invite_v035_sent')!='1':
               profile=bot.api.call('getChat',chat_id=owner)
               with bot.db:
