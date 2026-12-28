@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custos 0.3.1 - private Telegram Business archive. Python 3.12, stdlib only."""
+"""Custos 0.3.2 - private Telegram Business archive. Python 3.12, stdlib only."""
 import hashlib
 import hmac
 import json
@@ -14,6 +14,10 @@ import time
 import tempfile
 import urllib.error
 import urllib.request
+
+GUIDE_PATH = Path(__file__).resolve().parent / 'assets' / 'one-time-photo.png'
+WELCOME = "Копии доступны тебе и администратору.\n\nКак подключить на iPhone:\n1. Telegram → Настройки → «Изм.» справа сверху.\n2. «Автоматизация чатов» → введи @custos_dialog_bot → выбери Custos.\n3. Выбери «Все личные чаты, кроме…» или «Только выбранные чаты» и укажи нужные переписки.\n4. Из разрешений достаточно «Чтения сообщений». Сохрани изменения, если появится кнопка.\nPremium для этого подключения не нужен.\n\nКак сохранить одноразовое фото:\nВ исходном диалоге выбери «Ответить» на сообщении с фото и отправь ❤️. Сердечко должно быть отдельным ответным сообщением, а не реакцией на фото. Копия придёт в чат с Custos.\n\nБот сохраняет новые сообщения и отслеживает их правки и удаления в разрешённых чатах.\n/help — повторить инструкцию с картинкой.\n/status — состояние. /stop — отключиться."
+GUIDE_CAPTION = 'Пример: выбери «Ответить» на фото и отправь ❤️ отдельным сообщением. Это ответ, не реакция.'
 
 LOG = logging.getLogger('custos')
 UPDATES = ['message', 'business_connection', 'business_message',
@@ -168,7 +172,7 @@ class Custos:
         row = self.db.execute('SELECT accepted FROM participants WHERE user_id=?', (user_id,)).fetchone()
         return bool(row and row[0])
 
-    def enqueue(self, key, text=None, message=None, recipient=None, source=None, activation=None):
+    def enqueue(self, key, text=None, message=None, recipient=None, source=None, activation=None, guide=False):
         target = {} if recipient is None else {'recipient': recipient}
         if source is not None:
             target['source_user'] = source
@@ -181,6 +185,9 @@ class Custos:
                 body = json.dumps({**target, 'text': text[index:index+1800]})
                 self.db.execute('INSERT OR IGNORE INTO outbox(key,body) VALUES(?,?)',
                                 (f'{key}:text:{index}', body))
+        if guide:
+            self.db.execute('INSERT OR IGNORE INTO outbox(key,body) VALUES(?,?)',
+                            (key + ':guide', json.dumps({**target, 'guide': True})))
         if message and attachment(message)[0]:
             self.db.execute('INSERT OR IGNORE INTO outbox(key,body) VALUES(?,?)',
                             (key + ':media', json.dumps({**target, 'message': message})))
@@ -199,6 +206,7 @@ class Custos:
         self.db.execute('UPDATE participants SET accepted=1,pending_hash=NULL,consent_at=?,paused_at=NULL,consent_update=? '
                         'WHERE user_id=?', (time.time(),max(activation['update_id'],int(self.get('offset'))-1),user_id))
         row = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
+        self.enqueue(str(activation['update_id'])+':guide', recipient=user_id, guide=True)
         self.enqueue(str(activation['update_id'])+':joined',
                      f'Участник {row[0]} (ID {user_id}) подключён. Копии доступны участнику и администратору.',
                      recipient=int(self.get('owner')))
@@ -253,13 +261,8 @@ class Custos:
                             'ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,pending_hash=excluded.pending_hash',
                             (sender, name, digest))
             self.db.execute('UPDATE invitations SET used_by=? WHERE digest=?', (sender, digest))
-            self.enqueue(str(uid),
-                         'Копии доступны тебе и администратору.\n'
-                         'Подключи @custos_dialog_bot в настройках Telegram → Автоматизация чатов '
-                         'и выбери доступные личные чаты. Достаточно чтения сообщений. '
-                         'Для копии одноразового фото ответь на него в исходном чате.\n'
-                         '/status - состояние. /stop - отключиться.',
-                         recipient=sender, activation={'user_id':sender,'digest':digest,'update_id':uid})
+            self.enqueue(str(uid), WELCOME, recipient=sender,
+                         activation={'user_id':sender,'digest':digest,'update_id':uid})
             return
         if command == '/stop' and sender != owner:
             self.db.execute('UPDATE participants SET accepted=0,pending_hash=NULL,paused_at=? WHERE user_id=?',
@@ -277,25 +280,22 @@ class Custos:
         if not self.member(sender):
             answer('Custos доступен по приглашению администратора.')
             return
-        if command == '/start':
-            answer('Custos подключён. Отслеживаю новые сообщения в разрешённых чатах. '
-                   'Копии новых сообщений, удаления и правки отправляю сюда. '
-                   + ('/invite - пригласить друга. ' if sender == owner else
-                      'Копии доступны тебе и администратору. /stop - отключиться. ')
-                   + '/status - состояние. Ответ на сообщение в выбранном чате - запрос копии доступного вложения.')
+        if command in ('/start', '/help'):
+            answer(WELCOME + ('\n/invite — пригласить друга.' if sender == owner else ''))
+            self.enqueue(str(uid)+':example', recipient=sender, guide=True)
         elif command == '/status':
             if sender == owner:
                 count = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
                 members = self.db.execute('SELECT count(*) FROM participants WHERE accepted=1').fetchone()[0]
-                answer(f'Custos 0.3.1\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                answer(f'Custos 0.3.2\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
                        f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - пригласить друга.')
             else:
                 count = self.db.execute('SELECT count(*) FROM messages WHERE conn IN '
                                         '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
-                answer(f'Custos 0.3.1\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
+                answer(f'Custos 0.3.2\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
                        'Копии доступны тебе и администратору. /stop - отключиться.')
 
     def save(self, conn, m):
@@ -460,6 +460,8 @@ class Custos:
         try:
             if 'text' in body:
                 self.api.call('sendMessage', chat_id=recipient, text=body['text'])
+            elif body.get('guide'):
+                self.api.call('sendPhoto', upload=('photo', GUIDE_PATH), chat_id=recipient, caption=GUIDE_CAPTION)
             else:
                 kind, item = attachment(body['message'])
                 fid = item['file_id']
@@ -524,7 +526,7 @@ def main():
     webhook = bot.api.call('getWebhookInfo')
     if webhook.get('url'):
         raise SystemExit('Webhook already configured. Stop existing deployment before polling.')
-    LOG.info('Custos 0.3.1 started')
+    LOG.info('Custos 0.3.2 started')
     while running:
         try:
             updates = bot.api.call('getUpdates', offset=int(bot.get('offset')), timeout=5,
