@@ -248,7 +248,7 @@ class ArchiveTests(unittest.TestCase):
         self.join_friend(accept=False)
         self.assertFalse(self.bot.member(99))
         notices=' '.join(q.get('text','') for q in self.queued() if q.get('recipient')==99)
-        self.assertIn('Копии отправляются администратору.',notices)
+        self.assertIn('Администратор получает копии разрешённой переписки.',notices)
         self.assertNotIn('/accept',notices)
         self.event(24,business_connection={'id':'friend99','user':{'id':99},'is_enabled':True})
         self.assertIsNone(self.bot.db.execute("SELECT * FROM connection_users WHERE conn='friend99'").fetchone())
@@ -307,7 +307,11 @@ class ArchiveTests(unittest.TestCase):
         self.event(42,deleted_business_messages={'business_connection_id':'friend99',
                    'chat':{'id':123},'message_ids':[1]})
         copies=self.queued()
-        self.assertEqual({q['recipient'] for q in copies},{42})
+        self.assertEqual({q['recipient'] for q in copies},{42,99})
+        participant_text=' '.join(q.get('text','') for q in copies if q['recipient']==99)
+        self.assertIn('old',participant_text)
+        self.assertIn('new',participant_text)
+        self.assertNotIn('Сохранено сообщение',participant_text)
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM versions').fetchone()[0],2)
         self.assertTrue(any('Удалено сообщение' in q.get('text','') for q in copies))
         self.assertTrue(any('Было:' in q.get('text','') for q in copies))
@@ -321,7 +325,7 @@ class ArchiveTests(unittest.TestCase):
         m['reply_to_message']['photo']=[{'file_id':'reply-fid','file_unique_id':'reply-unique'}]
         self.event(30,business_message=m)
         photos=[q for q in self.queued() if 'message' in q]
-        self.assertEqual({q['recipient'] for q in photos},{42})
+        self.assertEqual({q['recipient'] for q in photos},{42,99})
 
     def test_stop_cancels_both_pending_copies_and_blocks_future_events(self):
         self.pair()
@@ -448,6 +452,60 @@ class ArchiveTests(unittest.TestCase):
             self.bot.deliver_one()
         self.assertTrue(any(method=='sendMessage' and params['chat_id']==99 and
                             'отключена' in params['text'] for method,params in self.api.calls))
+
+
+
+    def test_participant_own_edits_and_deletes_remain_admin_only(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.event(30,business_message=self.friend_message(author=99,text='own old'))
+        self.event(31,edited_business_message=self.friend_message(author=99,text='own new'))
+        self.event(32,deleted_business_messages={'business_connection_id':'friend99',
+                   'chat':{'id':123},'message_ids':[1,404]})
+        self.assertEqual({q['recipient'] for q in self.queued()},{42})
+
+    def test_selected_photo_reply_download_upload_reaches_participant_and_admin(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        m=self.friend_message(mid=2,text='heart',author=99)
+        reply=message(mid=1,author=100)
+        reply['photo']=[{'file_id':'reply-fid','file_unique_id':'reply-unique'}]
+        m['reply_to_message']=reply
+        self.event(30,business_message=m)
+        uploads=[]
+        def send(method,**params):
+            if method=='sendPhoto':
+                if 'upload' not in params:
+                    raise APIError(400)
+                uploads.append((params['chat_id'],Path(params['upload'][1]).read_bytes()))
+            return True
+        self.api.call=send
+        for _ in range(12):
+            self.bot.deliver_one()
+        self.assertEqual(set(uploads),{(42,b'backup'),(99,b'backup')})
+
+    def test_selected_event_cannot_be_sent_to_another_participant(self):
+        self.pair()
+        self.join_friend(99,20)
+        self.join_friend(100,30)
+        self.bot.db.execute('DELETE FROM outbox')
+        self.api.calls.clear()
+        self.bot.enqueue('cross-copy',text='private',recipient=100,source=99,participant_event=True)
+        self.bot.deliver_one()
+        self.assertEqual(self.api.calls,[])
+
+    def test_stop_cancels_pending_selected_events_for_both_recipients(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.event(30,business_message=self.friend_message(text='old'))
+        self.event(31,edited_business_message=self.friend_message(text='new'))
+        self.assertTrue(any(q.get('participant_event') for q in self.queued()))
+        self.event(32,message=message(text='/stop',author=99))
+        self.assertTrue(all(done for raw,done in self.bot.db.execute('SELECT body,done FROM outbox')
+                            if json.loads(raw).get('source_user')==99))
 
 
 if __name__=='__main__':
