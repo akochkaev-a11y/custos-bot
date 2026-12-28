@@ -1,0 +1,76 @@
+name: Custos Tashkent health check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-tashkent-health.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  health:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Prepare existing deployment identity
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not raw or not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing deployment SSH key missing or invalid')
+          path=pathlib.Path(os.environ['RUNNER_TEMP'])/'custos-key'
+          path.write_text('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+          path.chmod(0o600)
+          PY
+
+      - name: Pin verified Tashkent SSH host
+        run: |
+          printf '%s\n' '62.122.216.100 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF6Ng8dh/gIMqjRCPRPb2Bzc5EK5vIlKbNFnX/CODlbL' > "$RUNNER_TEMP/custos-known-hosts"
+
+      - name: Verify live service and archive queues without printing message contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10)
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'bash -se' <<'SH'
+          set -euo pipefail
+          systemctl is-active custos.service
+          systemctl is-enabled custos.service
+          systemctl show custos.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus --no-pager
+          python3 - <<'PY'
+          import json,sqlite3,sys,stat
+          from pathlib import Path
+          sys.path.insert(0,'/opt/custos')
+          from custos import API,APIError
+          config_path=Path('/etc/custos/config.json')
+          config=json.loads(config_path.read_text())
+          try:
+              me=API(config['token']).call('getMe')
+              print('BOT_IDENTITY_OK',me.get('username')=='custos_dialog_bot')
+          except APIError as e:
+              print('TELEGRAM_API_ERROR',e.code)
+              raise SystemExit(1)
+          with sqlite3.connect('file:/var/lib/custos/archive.sqlite3?mode=ro',uri=True) as db:
+              owner=db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()
+              print('OWNER_BOUND',bool(owner and int(owner[0])))
+              for label,query in [
+                  ('ACTIVE_CONNECTIONS','SELECT count(*) FROM connections WHERE enabled=1'),
+                  ('ARCHIVED_MESSAGES','SELECT count(*) FROM messages'),
+                  ('MESSAGE_VERSIONS','SELECT count(*) FROM versions'),
+                  ('INBOX_PENDING','SELECT count(*) FROM inbox WHERE done=0'),
+                  ('OUTBOX_PENDING','SELECT count(*) FROM outbox WHERE done=0'),
+                  ('OUTBOX_DELIVERED','SELECT count(*) FROM outbox WHERE done=1')]:
+                  print(label,db.execute(query).fetchone()[0])
+              print('SQLITE_CHECK',db.execute('PRAGMA quick_check').fetchone()[0])
+          print('CONFIG_MODE',oct(stat.S_IMODE(config_path.stat().st_mode)))
+          PY
+          SH
+      - name: Remove temporary private identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/custos-key"
