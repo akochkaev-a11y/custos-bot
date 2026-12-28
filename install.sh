@@ -11,8 +11,8 @@ id custos >/dev/null 2>&1 || useradd --system --home /var/lib/custos --shell /us
 install -d -m 750 -o root -g custos /etc/custos
 install -d -m 755 /opt/custos
 install -d -m 755 /opt/custos/assets
-base64 --decode assets/one-time-photo.png.b64 > /opt/custos/assets/one-time-photo.png
-chmod 644 /opt/custos/assets/one-time-photo.png
+base64 --decode assets/one-time-photo.jpg.b64 > /opt/custos/assets/one-time-photo.jpg
+chmod 644 /opt/custos/assets/one-time-photo.jpg
 install -m 644 custos.py /opt/custos/custos.py
 install -m 644 deploy/custos.service /etc/systemd/system/custos.service
 if [[ ! -f /etc/custos/config.json ]]; then
