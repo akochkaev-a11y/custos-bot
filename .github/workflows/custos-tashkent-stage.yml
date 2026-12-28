@@ -1,0 +1,70 @@
+name: Stage Custos on Tashkent
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-tashkent-stage.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custos-tashkent-deployment
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare existing deployment identity
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not raw or not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing deployment SSH key missing or invalid')
+          path=pathlib.Path(os.environ['RUNNER_TEMP'])/'custos-key'
+          path.write_text('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+          path.chmod(0o600)
+          PY
+
+      - name: Pin verified Tashkent SSH host
+        run: |
+          printf '%s\n' '62.122.216.100 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF6Ng8dh/gIMqjRCPRPb2Bzc5EK5vIlKbNFnX/CODlbL' > "$RUNNER_TEMP/custos-known-hosts"
+      - name: Test and stage saved application
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -v
+          python3 -m py_compile custos.py deploy/configure.py
+          ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10)
+          tar -cf "$RUNNER_TEMP/custos-source.tar" custos.py deploy tests
+          scp "${ssh_opts[@]}" "$RUNNER_TEMP/custos-source.tar" root@62.122.216.100:/root/custos-transfer.tar
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'mkdir -p /root/custos-deploy && tar -xf /root/custos-transfer.tar -C /root/custos-deploy && bash /root/custos-deploy/deploy/stage.sh'
+      - name: Verify token and owner connection before activation
+        env:
+          CUSTOS_BOT_TOKEN: ${{ secrets.CUSTOS_BOT_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CUSTOS_BOT_TOKEN"
+          ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10)
+          status=0
+          printf '%s' "$CUSTOS_BOT_TOKEN" | ssh "${ssh_opts[@]}" root@62.122.216.100 'python3 /opt/custos/deploy/configure.py' || status=$?
+          if test "$status" != 0; then
+            echo "CUSTOS_STAGED_NOT_ACTIVATED: configuration requires verified owner or resolution of the error above"
+            ssh "${ssh_opts[@]}" root@62.122.216.100 'systemctl show custos.service -p ActiveState -p UnitFileState --no-pager'
+            exit 0
+          fi
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'systemctl enable --now custos.service && sleep 8 && systemctl is-active custos.service'
+          echo 'CUSTOS_ACTIVATED'
+      - name: Remove temporary private identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/custos-key"
