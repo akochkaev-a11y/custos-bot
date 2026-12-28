@@ -232,7 +232,8 @@ class ArchiveTests(unittest.TestCase):
         token=invitation.split('start=join_',1)[1].split()[0]
         self.event(uid+1,message=message(text='/start join_'+token,author=user_id))
         if accept:
-            self.event(uid+2,message=message(text='/accept',author=user_id))
+            for _ in range(20):
+                self.bot.deliver_one()
             self.event(uid+3,business_connection={'id':f'friend{user_id}',
                        'user':{'id':user_id},'is_enabled':True})
         return token
@@ -242,15 +243,17 @@ class ArchiveTests(unittest.TestCase):
         m['business_connection_id']=f'friend{user_id}'
         return m
 
-    def test_invitation_requires_explicit_consent(self):
+    def test_notice_is_delivered_before_automatic_activation(self):
         self.pair()
         self.join_friend(accept=False)
         self.assertFalse(self.bot.member(99))
         notices=' '.join(q.get('text','') for q in self.queued() if q.get('recipient')==99)
-        self.assertIn('И администратору',notices)
+        self.assertIn('Копии доступны тебе и администратору.',notices)
+        self.assertNotIn('/accept',notices)
         self.event(24,business_connection={'id':'friend99','user':{'id':99},'is_enabled':True})
         self.assertIsNone(self.bot.db.execute("SELECT * FROM connection_users WHERE conn='friend99'").fetchone())
-        self.event(25,message=message(text='/accept',author=99))
+        for _ in range(20):
+            self.bot.deliver_one()
         self.assertTrue(self.bot.member(99))
         self.assertIsNotNone(self.bot.db.execute('SELECT consent_at FROM participants WHERE user_id=99').fetchone()[0])
 
@@ -261,8 +264,9 @@ class ArchiveTests(unittest.TestCase):
         self.event(31,message=message(text='/accept',author=100))
         self.assertFalse(self.bot.member(100))
         self.join_friend(user_id=101,uid=40,accept=False)
-        self.bot.db.execute('UPDATE invitations SET expires=0 WHERE used_by IS NULL')
-        self.event(45,message=message(text='/accept',author=101))
+        self.bot.db.execute('UPDATE invitations SET expires=0 WHERE used_by=101')
+        for _ in range(20):
+            self.bot.deliver_one()
         self.assertFalse(self.bot.member(101))
 
     def test_stranger_cannot_invite_or_collect(self):
@@ -332,17 +336,38 @@ class ArchiveTests(unittest.TestCase):
         self.event(33,business_message=self.friend_message(mid=2))
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],1)
 
-    def test_preconsent_updates_are_not_archived_after_batch_reordering(self):
+    def test_updates_before_notice_delivery_are_not_archived(self):
         self.pair()
         self.join_friend(accept=False)
         self.api.call=lambda method,**params: {'user':{'id':99},'is_enabled':True}
-        self.bot.ingest([{'update_id':22,'business_message':self.friend_message()},
-                         {'update_id':23,'message':message(text='/accept',author=99)}])
-        self.bot.process()
-        self.assertTrue(self.bot.member(99))
+        self.event(22,business_message=self.friend_message())
+        self.assertFalse(self.bot.member(99))
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],0)
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertTrue(self.bot.member(99))
         self.event(24,business_message=self.friend_message(mid=2))
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],1)
+
+    def test_notice_delivery_failure_does_not_activate(self):
+        self.pair()
+        self.join_friend(accept=False)
+        self.api.fail=APIError(429,60)
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertFalse(self.bot.member(99))
+
+    def test_stop_before_notice_prevents_automatic_activation(self):
+        self.pair()
+        token=self.join_friend(accept=False)
+        self.event(22,message=message(text='/stop',author=99))
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertFalse(self.bot.member(99))
+        self.event(23,message=message(text='/start join_'+token,author=99))
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertFalse(self.bot.member(99))
 
     def test_revoked_consent_survives_restart_and_requires_new_invitation(self):
         self.pair()
