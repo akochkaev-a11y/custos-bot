@@ -96,12 +96,12 @@ jobs:
                   if pending.get('source_user') is not None and int(pending.get('recipient',owner))!=owner and (int(pending.get('recipient',owner))!=pending['source_user'] or not pending.get('participant_event')):
                       bot.db.execute('UPDATE outbox SET done=1 WHERE key=?',(pending_key,))
           print('ILLUSTRATED_WELCOME_READY')
-          if bot.get('welcome_visual_v1_sent')!='1':
+          if bot.get('welcome_visual_v2_sent')!='1':
               with bot.db:
-                  bot.private('welcome-visual-v1',{'from':{'id':owner},'text':'/help'})
-                  bot.set('welcome_visual_v1_sent',1)
-          text_key=f'welcome-visual-v1:to:{owner}:text:0'
-          guide_key=f'welcome-visual-v1:example:to:{owner}:guide'
+                  bot.private('welcome-visual-v2',{'from':{'id':owner},'text':'/help'})
+                  bot.set('welcome_visual_v2_sent',1)
+          text_key=f'welcome-visual-v2:to:{owner}:text:0'
+          guide_key=f'welcome-visual-v2:example:to:{owner}:guide'
           text_done=guide_done=False
           for _ in range(20):
               time.sleep(2)
