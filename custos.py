@@ -11,6 +11,7 @@ import shutil
 import signal
 import sqlite3
 import time
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -70,6 +71,8 @@ class API:
 
     def download(self, file_id, dest, limit):
         info = self.call('getFile', file_id=file_id)
+        if not info.get('file_path'):
+            raise APIError(400)
         if info.get('file_size', 0) > limit:
             raise APIError(413)
         total = 0
@@ -83,6 +86,8 @@ class API:
                             raise APIError(413)
                         f.write(chunk)
             partial.replace(dest)
+        except urllib.error.HTTPError as error:
+            raise APIError(error.code) from None
         except (OSError, ValueError):
             raise APIError(0) from None
         finally:
@@ -325,8 +330,28 @@ class Custos:
                     if backup and Path(backup[0]).is_file():
                         self.api.call(MEDIA[kind], upload=(kind, backup[0]), chat_id=owner)
                     else:
-                        self.api.call('sendMessage', chat_id=owner,
-                                      text='Вложение недоступно для копирования. Локальная копия отсутствует.')
+                        # Some accessible files cannot be reused by file_id.
+                        # Download through getFile and upload the actual bytes.
+                        limit = min(20*1024**2, self.quota,
+                                    shutil.disk_usage(self.root).free-2*1024**3)
+                        try:
+                            if limit <= 0:
+                                raise APIError(413)
+                            with tempfile.TemporaryDirectory(prefix='upload-', dir=self.media) as temporary:
+                                path = Path(temporary) / ('attachment.jpg' if kind == 'photo' else 'attachment.bin')
+                                self.api.download(fid, path, limit)
+                                self.api.call(MEDIA[kind], upload=(kind, path), chat_id=owner)
+                            with self.db:
+                                self.set('media_uploads', int(self.get('media_uploads')) + 1)
+                            LOG.info('Attachment delivered via download and upload')
+                        except APIError as download_error:
+                            if download_error.code not in (400,403,404,413):
+                                raise
+                            LOG.warning('Attachment download/upload unavailable: code=%s', download_error.code)
+                            self.api.call('sendMessage', chat_id=owner,
+                                          text='Не удалось сохранить вложение: Telegram отказал в загрузке '
+                                          'или отправке файла либо превышен лимит размера/места '
+                                          f'(код {download_error.code}).')
             with self.db:
                 self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
         except APIError as e:
