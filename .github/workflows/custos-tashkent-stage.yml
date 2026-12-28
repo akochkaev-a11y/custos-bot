@@ -45,7 +45,7 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 -m py_compile custos.py deploy/configure.py
           ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10)
-          tar -cf "$RUNNER_TEMP/custos-source.tar" custos.py deploy tests
+          tar -cf "$RUNNER_TEMP/custos-source.tar" custos.py deploy tests assets
           scp "${ssh_opts[@]}" "$RUNNER_TEMP/custos-source.tar" root@62.122.216.100:/root/custos-transfer.tar
           ssh "${ssh_opts[@]}" root@62.122.216.100 'mkdir -p /root/custos-deploy && tar -xf /root/custos-transfer.tar -C /root/custos-deploy && bash /root/custos-deploy/deploy/stage.sh'
       - name: Verify token and owner connection before activation
@@ -65,7 +65,7 @@ jobs:
           fi
           ssh "${ssh_opts[@]}" root@62.122.216.100 'systemctl enable --now custos.service && sleep 8 && systemctl is-active custos.service'
           echo 'CUSTOS_ACTIVATED'
-      - name: Verify participant support and deliver first owner invitation
+      - name: Verify illustrated welcome and deliver owner preview
         shell: bash
         run: |
           set -euo pipefail
@@ -77,44 +77,35 @@ jobs:
           import json,sys,time
           from pathlib import Path
           sys.path.insert(0,'/opt/custos')
-          from custos import API,Custos
+          from custos import API,Custos,WELCOME,GUIDE_PATH
           config=json.loads(Path('/etc/custos/config.json').read_text())
           bot=Custos(config.get('data_dir','/var/lib/custos'),API(config['token']),config['setup_code'])
           owner=int(bot.get('owner'))
           assert owner and bot.member(owner)
-          assert bot.db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('participants','invitations','connection_users')").fetchone()[0]==3
-          print('PARTICIPANT_SCHEMA_OK')
-          import inspect
-          registration=inspect.getsource(Custos.private)
-          assert '/accept' not in registration
-          assert 'Копии доступны тебе и администратору.' in registration
-          print('SHORT_REGISTRATION_READY')
-          if bot.get('friends_onboarding_created')!='1':
-              profile=bot.api.call('getChat',chat_id=owner)
+          assert 'Копии доступны тебе и администратору.' in WELCOME
+          assert '«Изм.»' in WELCOME
+          assert 'а не реакцией' in WELCOME
+          assert GUIDE_PATH.read_bytes()[:8]==bytes([137,80,78,71,13,10,26,10])
+          print('ILLUSTRATED_WELCOME_READY')
+          if bot.get('welcome_v032_sent')!='1':
               with bot.db:
-                  bot.enqueue('friends-v03-info',
-                      'Custos обновлён: друзья подключаются по одноразовым приглашениям. '
-                      'Каждый видит только свои копии, ты получаешь копии всех подключённых участников. '
-                      'При открытии приглашения друг видит: «Копии доступны тебе и администратору». '
-                      'Затем подключает бота в «Автоматизации чатов». '
-                      '/stop отключает сбор для участника. /invite выдаёт следующее приглашение. '
-                      'Если в BotFather включено ограничение подключения «только владелец», '
-                      'разреши подключение другим пользователям в настройках Secretary Mode.',
-                      recipient=owner)
-                  bot.private('friends-v03-invite',{'from':{'id':owner,'first_name':profile.get('first_name','Владелец')},
-                                                  'text':'/invite'})
-                  bot.set('friends_onboarding_created',1)
-          key=f'friends-v03-invite:to:{owner}:text:0'
-          result=None
-          for _ in range(15):
+                  bot.private('welcome-v032',{'from':{'id':owner},'text':'/help'})
+                  bot.set('welcome_v032_sent',1)
+          text_key=f'welcome-v032:to:{owner}:text:0'
+          guide_key=f'welcome-v032:example:to:{owner}:guide'
+          text_done=guide_done=False
+          for _ in range(20):
               time.sleep(2)
-              result=bot.db.execute('SELECT done FROM outbox WHERE key=?',(key,)).fetchone()
-              if result and result[0]:
+              rows=dict(bot.db.execute('SELECT key,done FROM outbox WHERE key IN (?,?)',(text_key,guide_key)))
+              text_done=bool(rows.get(text_key))
+              guide_done=bool(rows.get(guide_key))
+              if text_done and guide_done:
                   break
-          print('OWNER_INVITATION_DELIVERED',bool(result and result[0]))
+          print('WELCOME_TEXT_DELIVERED',text_done)
+          print('GUIDE_PHOTO_DELIVERED',guide_done)
           print('ARCHIVE_QUICK_CHECK',bot.db.execute('PRAGMA quick_check').fetchone()[0])
           bot.db.close()
-          if not result or not result[0]:
+          if not text_done or not guide_done:
               raise SystemExit(1)
           PY
           SH
