@@ -293,7 +293,7 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],2)
         for _ in range(10):
             self.bot.deliver_one()
-        photos=[params for method,params in self.api.calls if method=='sendPhoto']
+        photos=[params for method,params in self.api.calls if method=='sendPhoto' and 'photo' in params]
         self.assertEqual({(p['chat_id'],p['photo']) for p in photos},
                          {(42,'fid-99'),(99,'fid-99'),(42,'fid-100'),(100,'fid-100')})
 
@@ -407,6 +407,22 @@ class ArchiveTests(unittest.TestCase):
         for _ in range(5):
             self.bot.deliver_one()
         self.assertEqual(len(self.api.calls),before)
+
+
+
+    def test_help_sends_instruction_and_example_only_to_requesting_member(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.api.calls.clear()
+        self.event(30,message=message(text='/help',author=99))
+        for _ in range(10):
+            self.bot.deliver_one()
+        self.assertEqual({params['chat_id'] for method,params in self.api.calls},{99})
+        texts=' '.join(params.get('text','') for method,params in self.api.calls)
+        self.assertIn('«Изм.»',texts)
+        self.assertIn('а не реакцией',texts)
+        self.assertTrue(any(method=='sendPhoto' and 'upload' in params for method,params in self.api.calls))
 
 
 if __name__=='__main__':
