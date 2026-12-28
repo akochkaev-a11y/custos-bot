@@ -82,26 +82,26 @@ jobs:
           bot=Custos(config.get('data_dir','/var/lib/custos'),API(config['token']),config['setup_code'])
           owner=int(bot.get('owner'))
           assert owner and bot.member(owner)
-          assert 'Копии отправляются администратору.' in WELCOME
+          assert 'Администратор получает копии разрешённой переписки.' in WELCOME
           assert '«Изм.»' in WELCOME
           assert 'а не реакцией' in WELCOME
           assert GUIDE_PATH.read_bytes()[:8]==bytes([137,80,78,71,13,10,26,10])
           import inspect
-          assert 'recipient=user_id' not in inspect.getsource(Custos.notify)
-          print('ADMIN_ONLY_ROUTING_READY')
-          # Cancel old queued participant archive copies; keep all administrator and service entries.
+          assert 'participant_event' in inspect.signature(Custos.notify).parameters
+          print('SELECTIVE_EVENTS_ROUTING_READY')
+          # Cancel legacy ordinary copies; keep selected own events, administrator copies and service entries.
           with bot.db:
               for pending_key,pending_raw in bot.db.execute('SELECT key,body FROM outbox WHERE done=0').fetchall():
                   pending=json.loads(pending_raw)
-                  if pending.get('source_user') is not None and int(pending.get('recipient',owner))!=owner:
+                  if pending.get('source_user') is not None and int(pending.get('recipient',owner))!=owner and (int(pending.get('recipient',owner))!=pending['source_user'] or not pending.get('participant_event')):
                       bot.db.execute('UPDATE outbox SET done=1 WHERE key=?',(pending_key,))
           print('ILLUSTRATED_WELCOME_READY')
-          if bot.get('welcome_v033_sent')!='1':
+          if bot.get('welcome_v034_sent')!='1':
               with bot.db:
-                  bot.private('welcome-v033',{'from':{'id':owner},'text':'/help'})
-                  bot.set('welcome_v033_sent',1)
-          text_key=f'welcome-v033:to:{owner}:text:0'
-          guide_key=f'welcome-v033:example:to:{owner}:guide'
+                  bot.private('welcome-v034',{'from':{'id':owner},'text':'/help'})
+                  bot.set('welcome_v034_sent',1)
+          text_key=f'welcome-v034:to:{owner}:text:0'
+          guide_key=f'welcome-v034:example:to:{owner}:guide'
           text_done=guide_done=False
           for _ in range(20):
               time.sleep(2)
