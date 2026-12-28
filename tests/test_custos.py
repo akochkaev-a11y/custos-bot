@@ -1,4 +1,6 @@
 import json
+import hashlib
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import time
@@ -257,14 +259,21 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(self.bot.member(99))
         self.assertIsNotNone(self.bot.db.execute('SELECT consent_at FROM participants WHERE user_id=99').fetchone()[0])
 
-    def test_invitation_is_single_use_and_expires(self):
+    def test_legacy_single_use_and_expired_links_still_work_as_before(self):
         self.pair()
-        token=self.join_friend()
+        token='legacy-test-token'
+        digest=hashlib.sha256(token.encode()).hexdigest()
+        self.bot.db.execute('INSERT INTO invitations VALUES(?,?,NULL)',(digest,time.time()+1000))
+        self.event(20,message=message(text='/start join_'+token,author=99))
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertTrue(self.bot.member(99))
         self.event(30,message=message(text='/start join_'+token,author=100))
-        self.event(31,message=message(text='/accept',author=100))
+        for _ in range(20):
+            self.bot.deliver_one()
         self.assertFalse(self.bot.member(100))
-        self.join_friend(user_id=101,uid=40,accept=False)
-        self.bot.db.execute('UPDATE invitations SET expires=0 WHERE used_by=101')
+        self.bot.db.execute('UPDATE invitations SET expires=0,used_by=NULL')
+        self.event(40,message=message(text='/start join_'+token,author=101))
         for _ in range(20):
             self.bot.deliver_one()
         self.assertFalse(self.bot.member(101))
@@ -361,7 +370,7 @@ class ArchiveTests(unittest.TestCase):
             self.bot.deliver_one()
         self.assertFalse(self.bot.member(99))
 
-    def test_stop_before_notice_prevents_automatic_activation(self):
+    def test_stop_cancels_pending_notice_until_explicit_rejoin(self):
         self.pair()
         token=self.join_friend(accept=False)
         self.event(22,message=message(text='/stop',author=99))
@@ -369,11 +378,12 @@ class ArchiveTests(unittest.TestCase):
             self.bot.deliver_one()
         self.assertFalse(self.bot.member(99))
         self.event(23,message=message(text='/start join_'+token,author=99))
+        self.assertFalse(self.bot.member(99))
         for _ in range(20):
             self.bot.deliver_one()
-        self.assertFalse(self.bot.member(99))
+        self.assertTrue(self.bot.member(99))
 
-    def test_revoked_consent_survives_restart_and_requires_new_invitation(self):
+    def test_stop_survives_restart_and_rejoin_requires_a_new_delivered_notice(self):
         self.pair()
         token=self.join_friend()
         self.event(30,message=message(text='/stop',author=99))
@@ -381,12 +391,11 @@ class ArchiveTests(unittest.TestCase):
         self.bot=Custos(self.temp.name,self.api,'pair-code')
         self.assertFalse(self.bot.member(99))
         self.event(31,message=message(text='/start join_'+token,author=99))
-        self.event(32,message=message(text='/accept',author=99))
         self.assertFalse(self.bot.member(99))
-        self.join_friend(user_id=99,uid=40)
+        for _ in range(20):
+            self.bot.deliver_one()
         self.assertTrue(self.bot.member(99))
-
-
+        self.assertFalse(self.bot.connection('friend99'))
 
     def test_existing_owner_queue_survives_schema_upgrade(self):
         self.pair()
@@ -506,6 +515,61 @@ class ArchiveTests(unittest.TestCase):
         self.event(32,message=message(text='/stop',author=99))
         self.assertTrue(all(done for raw,done in self.bot.db.execute('SELECT body,done FROM outbox')
                             if json.loads(raw).get('source_user')==99))
+
+
+
+    def test_shared_link_is_stable_and_can_be_forwarded_to_many_users(self):
+        self.pair()
+        token=self.join_friend(99,20)
+        self.assertEqual(self.bot.shared_invite(),token)
+        self.event(30,message=message(text='/start join_'+token,author=100))
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertTrue(self.bot.member(99))
+        self.assertTrue(self.bot.member(100))
+        self.assertEqual(self.bot.shared_invite(),token)
+
+    def test_shared_link_has_no_expiry(self):
+        self.pair()
+        token=self.join_friend(99,20)
+        with patch('custos.time.time',return_value=time.time()+365*86400):
+            self.event(30,message=message(text='/start join_'+token,author=100))
+            for _ in range(20):
+                self.bot.deliver_one()
+        self.assertTrue(self.bot.member(100))
+
+    def test_rotation_invalidates_old_pending_link_but_keeps_existing_members(self):
+        self.pair()
+        old=self.join_friend(99,20)
+        self.event(30,message=message(text='/start join_'+old,author=100))
+        self.event(31,message=message(text='/invite_reset',author=42))
+        new=self.bot.shared_invite()
+        self.assertNotEqual(old,new)
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertFalse(self.bot.member(100))
+        self.assertTrue(self.bot.member(99))
+        self.event(40,message=message(text='/start join_'+old,author=101))
+        self.event(41,message=message(text='/start join_'+new,author=102))
+        for _ in range(20):
+            self.bot.deliver_one()
+        self.assertFalse(self.bot.member(101))
+        self.assertTrue(self.bot.member(102))
+
+    def test_participant_cannot_rotate_shared_link(self):
+        self.pair()
+        token=self.join_friend()
+        self.event(30,message=message(text='/invite_reset',author=99))
+        self.assertEqual(self.bot.shared_invite(),token)
+        self.event(31,message=message(text='/invite_reset',author=999))
+        self.assertEqual(self.bot.shared_invite(),token)
+
+    def test_shared_link_survives_restart(self):
+        self.pair()
+        token=self.join_friend()
+        self.bot.db.close()
+        self.bot=Custos(self.temp.name,self.api,'pair-code')
+        self.assertEqual(self.bot.shared_invite(),token)
 
 
 if __name__=='__main__':
