@@ -65,7 +65,7 @@ jobs:
           fi
           ssh "${ssh_opts[@]}" root@62.122.216.100 'systemctl enable --now custos.service && sleep 8 && systemctl is-active custos.service'
           echo 'CUSTOS_ACTIVATED'
-      - name: Verify illustrated welcome and deliver owner preview
+      - name: Verify reusable link and deliver it to administrator
         shell: bash
         run: |
           set -euo pipefail
@@ -74,47 +74,37 @@ jobs:
           set -euo pipefail
           systemctl is-active --quiet custos.service
           runuser -u custos -- python3 - <<'PY'
-          import json,sys,time
+          import json,sys,time,hashlib
           from pathlib import Path
           sys.path.insert(0,'/opt/custos')
-          from custos import API,Custos,WELCOME,GUIDE_PATH
+          from custos import API,Custos,WELCOME
           config=json.loads(Path('/etc/custos/config.json').read_text())
           bot=Custos(config.get('data_dir','/var/lib/custos'),API(config['token']),config['setup_code'])
           owner=int(bot.get('owner'))
           assert owner and bot.member(owner)
           assert 'Администратор получает копии разрешённой переписки.' in WELCOME
-          assert '«Изм.»' in WELCOME
-          assert 'а не реакцией' in WELCOME
-          assert GUIDE_PATH.read_bytes()[:3]==bytes([255,216,255])
-          import inspect
-          assert 'participant_event' in inspect.signature(Custos.notify).parameters
-          print('SELECTIVE_EVENTS_ROUTING_READY')
-          # Cancel legacy ordinary copies; keep selected own events, administrator copies and service entries.
-          with bot.db:
-              for pending_key,pending_raw in bot.db.execute('SELECT key,body FROM outbox WHERE done=0').fetchall():
-                  pending=json.loads(pending_raw)
-                  if pending.get('source_user') is not None and int(pending.get('recipient',owner))!=owner and (int(pending.get('recipient',owner))!=pending['source_user'] or not pending.get('participant_event')):
-                      bot.db.execute('UPDATE outbox SET done=1 WHERE key=?',(pending_key,))
-          print('ILLUSTRATED_WELCOME_READY')
-          if bot.get('welcome_visual_v2_sent')!='1':
+          if bot.get('shared_invite_v035_sent')!='1':
+              profile=bot.api.call('getChat',chat_id=owner)
               with bot.db:
-                  bot.private('welcome-visual-v2',{'from':{'id':owner},'text':'/help'})
-                  bot.set('welcome_visual_v2_sent',1)
-          text_key=f'welcome-visual-v2:to:{owner}:text:0'
-          guide_key=f'welcome-visual-v2:example:to:{owner}:guide'
-          text_done=guide_done=False
+                  bot.private('shared-v035-invite',{'from':{'id':owner,'first_name':profile.get('first_name','Владелец')},
+                                                   'text':'/invite'})
+                  bot.set('shared_invite_v035_sent',1)
+          token=bot.get('shared_invite_token','')
+          assert token and bot.shared_invite()==token
+          assert bot.is_shared_invite(hashlib.sha256(token.encode()).hexdigest())
+          print('REUSABLE_INVITE_READY')
+          key=f'shared-v035-invite:to:{owner}:text:0'
+          done=False
           for _ in range(20):
               time.sleep(2)
-              rows=dict(bot.db.execute('SELECT key,done FROM outbox WHERE key IN (?,?)',(text_key,guide_key)))
-              text_done=bool(rows.get(text_key))
-              guide_done=bool(rows.get(guide_key))
-              if text_done and guide_done:
+              result=bot.db.execute('SELECT done FROM outbox WHERE key=?',(key,)).fetchone()
+              done=bool(result and result[0])
+              if done:
                   break
-          print('WELCOME_TEXT_DELIVERED',text_done)
-          print('GUIDE_PHOTO_DELIVERED',guide_done)
+          print('REUSABLE_LINK_DELIVERED',done)
           print('ARCHIVE_QUICK_CHECK',bot.db.execute('PRAGMA quick_check').fetchone()[0])
           bot.db.close()
-          if not text_done or not guide_done:
+          if not done:
               raise SystemExit(1)
           PY
           SH
