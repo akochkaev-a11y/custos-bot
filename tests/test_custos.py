@@ -226,5 +226,163 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(list(self.bot.media.iterdir()),[])
 
 
+    def join_friend(self, user_id=99, uid=20, accept=True):
+        self.event(uid,message=message(text='/invite',author=42))
+        invitation=next(q['text'] for q in reversed(self.queued()) if 'start=join_' in q.get('text',''))
+        token=invitation.split('start=join_',1)[1].split()[0]
+        self.event(uid+1,message=message(text='/start join_'+token,author=user_id))
+        if accept:
+            self.event(uid+2,message=message(text='/accept',author=user_id))
+            self.event(uid+3,business_connection={'id':f'friend{user_id}',
+                       'user':{'id':user_id},'is_enabled':True})
+        return token
+
+    def friend_message(self, user_id=99, **kwargs):
+        m=message(**kwargs)
+        m['business_connection_id']=f'friend{user_id}'
+        return m
+
+    def test_invitation_requires_explicit_consent(self):
+        self.pair()
+        self.join_friend(accept=False)
+        self.assertFalse(self.bot.member(99))
+        notices=' '.join(q.get('text','') for q in self.queued() if q.get('recipient')==99)
+        self.assertIn('И администратору',notices)
+        self.event(24,business_connection={'id':'friend99','user':{'id':99},'is_enabled':True})
+        self.assertIsNone(self.bot.db.execute("SELECT * FROM connection_users WHERE conn='friend99'").fetchone())
+        self.event(25,message=message(text='/accept',author=99))
+        self.assertTrue(self.bot.member(99))
+        self.assertIsNotNone(self.bot.db.execute('SELECT consent_at FROM participants WHERE user_id=99').fetchone()[0])
+
+    def test_invitation_is_single_use_and_expires(self):
+        self.pair()
+        token=self.join_friend()
+        self.event(30,message=message(text='/start join_'+token,author=100))
+        self.event(31,message=message(text='/accept',author=100))
+        self.assertFalse(self.bot.member(100))
+        self.join_friend(user_id=101,uid=40,accept=False)
+        self.bot.db.execute('UPDATE invitations SET expires=0 WHERE used_by IS NULL')
+        self.event(45,message=message(text='/accept',author=101))
+        self.assertFalse(self.bot.member(101))
+
+    def test_stranger_cannot_invite_or_collect(self):
+        self.pair()
+        self.event(11,message=message(text='/invite',author=999))
+        self.event(12,message=message(text='/accept',author=999))
+        self.event(13,business_connection={'id':'stranger','user':{'id':999},'is_enabled':True})
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM invitations').fetchone()[0],0)
+        self.assertFalse(self.bot.member(999))
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM connection_users').fetchone()[0],0)
+
+    def test_friends_receive_only_own_copies_and_admin_receives_both(self):
+        self.pair()
+        self.join_friend(99,20)
+        self.join_friend(100,30)
+        self.bot.db.execute('DELETE FROM outbox')
+        for uid,user_id in [(40,99),(41,100)]:
+            m=self.friend_message(user_id,text=f'private-{user_id}')
+            m['photo']=[{'file_id':f'fid-{user_id}','file_unique_id':f'unique-{user_id}'}]
+            self.event(uid,business_message=m)
+        for q in self.queued():
+            source=q['source_user']
+            self.assertIn(q['recipient'],[source,42])
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],2)
+        for _ in range(10):
+            self.bot.deliver_one()
+        photos=[params for method,params in self.api.calls if method=='sendPhoto']
+        self.assertEqual({(p['chat_id'],p['photo']) for p in photos},
+                         {(42,'fid-99'),(99,'fid-99'),(42,'fid-100'),(100,'fid-100')})
+
+    def test_friend_edits_and_deletes_are_mirrored_without_other_friends(self):
+        self.pair()
+        self.join_friend(99,20)
+        self.join_friend(100,30)
+        self.bot.db.execute('DELETE FROM outbox')
+        self.event(40,business_message=self.friend_message(text='old'))
+        self.event(41,edited_business_message=self.friend_message(text='new'))
+        self.event(42,deleted_business_messages={'business_connection_id':'friend99',
+                   'chat':{'id':123},'message_ids':[1]})
+        copies=self.queued()
+        self.assertEqual({q['recipient'] for q in copies},{42,99})
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM versions').fetchone()[0],2)
+        self.assertTrue(any('Удалено сообщение' in q.get('text','') for q in copies))
+        self.assertTrue(any('Было:' in q.get('text','') for q in copies))
+
+    def test_friend_reply_requests_media_for_self_and_admin(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        m=self.friend_message(mid=2,text='emoji',author=99)
+        m['reply_to_message']=message(mid=1)
+        m['reply_to_message']['photo']=[{'file_id':'reply-fid','file_unique_id':'reply-unique'}]
+        self.event(30,business_message=m)
+        photos=[q for q in self.queued() if 'message' in q]
+        self.assertEqual({q['recipient'] for q in photos},{42,99})
+
+    def test_stop_cancels_both_pending_copies_and_blocks_future_events(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.event(30,business_message=self.friend_message())
+        self.event(31,message=message(text='/stop',author=99))
+        self.assertFalse(self.bot.member(99))
+        self.assertTrue(all(done for (raw,done) in self.bot.db.execute('SELECT body,done FROM outbox')
+                            if json.loads(raw).get('source_user')==99))
+        self.event(32,business_connection={'id':'friend99','user':{'id':99},'is_enabled':True})
+        self.event(33,business_message=self.friend_message(mid=2))
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],1)
+
+    def test_preconsent_updates_are_not_archived_after_batch_reordering(self):
+        self.pair()
+        self.join_friend(accept=False)
+        self.api.call=lambda method,**params: {'user':{'id':99},'is_enabled':True}
+        self.bot.ingest([{'update_id':22,'business_message':self.friend_message()},
+                         {'update_id':23,'message':message(text='/accept',author=99)}])
+        self.bot.process()
+        self.assertTrue(self.bot.member(99))
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],0)
+        self.event(24,business_message=self.friend_message(mid=2))
+        self.assertEqual(self.bot.db.execute('SELECT count(*) FROM messages').fetchone()[0],1)
+
+    def test_revoked_consent_survives_restart_and_requires_new_invitation(self):
+        self.pair()
+        token=self.join_friend()
+        self.event(30,message=message(text='/stop',author=99))
+        self.bot.db.close()
+        self.bot=Custos(self.temp.name,self.api,'pair-code')
+        self.assertFalse(self.bot.member(99))
+        self.event(31,message=message(text='/start join_'+token,author=99))
+        self.event(32,message=message(text='/accept',author=99))
+        self.assertFalse(self.bot.member(99))
+        self.join_friend(user_id=99,uid=40)
+        self.assertTrue(self.bot.member(99))
+
+
+
+    def test_existing_owner_queue_survives_schema_upgrade(self):
+        self.pair()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.bot.enqueue('legacy',text='existing-owner-copy')
+        for table in ('participants','invitations','connection_users'):
+            self.bot.db.execute('DROP TABLE '+table)
+        self.bot.db.commit()
+        self.bot.db.close()
+        self.bot=Custos(self.temp.name,self.api,'pair-code')
+        self.bot.deliver_one()
+        self.assertIn(('sendMessage',{'chat_id':42,'text':'existing-owner-copy'}),self.api.calls)
+        self.assertEqual(self.bot.get('owner'),'42')
+
+    def test_delivery_checks_revoked_consent_even_without_queue_cleanup(self):
+        self.pair()
+        self.join_friend()
+        self.bot.db.execute('DELETE FROM outbox')
+        self.event(30,business_message=self.friend_message())
+        self.bot.db.execute('UPDATE participants SET accepted=0 WHERE user_id=99')
+        before=len(self.api.calls)
+        for _ in range(5):
+            self.bot.deliver_one()
+        self.assertEqual(len(self.api.calls),before)
+
+
 if __name__=='__main__':
     unittest.main()
