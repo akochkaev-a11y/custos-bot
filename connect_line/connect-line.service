@@ -1,0 +1,25 @@
+[Unit]
+Description=Connect Bot message relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=connect-line
+Group=connect-line
+Environment=CONNECT_LINE_CONFIG=/etc/connect-line/config.json
+ExecStart=/usr/bin/python3 /opt/connect-line/relay.py
+WorkingDirectory=/var/lib/connect-line
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/connect-line
+MemoryMax=192M
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target
