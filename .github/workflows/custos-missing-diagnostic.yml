@@ -1,0 +1,108 @@
+name: Custos read-only missing-message diagnostic
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-missing-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Prepare existing deployment identity
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not raw or not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing deployment SSH key missing or invalid')
+          path=pathlib.Path(os.environ['RUNNER_TEMP'])/'connect-key'
+          path.write_text('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+          path.chmod(0o600)
+          PY
+          printf '%s\n' '62.122.216.100 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF6Ng8dh/gIMqjRCPRPb2Bzc5EK5vIlKbNFnX/CODlbL' > "$RUNNER_TEMP/connect-known-hosts"
+      - name: Read sanitized message metadata and service events
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/connect-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/connect-known-hosts" -o ConnectTimeout=10)
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'python3 -' <<'PY'
+          import collections,datetime,hashlib,json,re,sqlite3,subprocess
+          from pathlib import Path
+          def emit(label,**data): print(label,json.dumps(data,ensure_ascii=False))
+          def stamp(ts): return datetime.datetime.fromtimestamp(ts,datetime.timezone.utc).isoformat() if ts else None
+          def alias(x): return hashlib.sha256(str(x).encode()).hexdigest()[:10]
+          def kind(m):
+              types=[x for x in ('text','photo','video','voice','audio','document','animation','sticker','video_note','contact','location','paid_media') if m.get(x)]
+              return types or ['unknown']
+          config=json.loads(Path('/etc/custos/config.json').read_text())
+          db=sqlite3.connect('file:'+config.get('data_dir','/var/lib/custos')+'/archive.sqlite3?mode=ro',uri=True)
+          db.execute('PRAGMA query_only=ON')
+          target_hash='2532b74737f2996d85c51338dcc4f8fc78d56361a6ced8d44c17ad62d976d82a'
+          target_ids=set(range(60111,60115))
+          owner=int(db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()[0])
+          chats={r[0] for r in db.execute('SELECT DISTINCT chat FROM messages')}
+          chats.update(r[0] for r in db.execute('SELECT DISTINCT chat FROM versions'))
+          outbox=[]
+          for key,raw,done,attempts in db.execute('SELECT key,body,done,attempts FROM outbox'):
+              body=json.loads(raw)
+              text=body.get('text','')
+              for candidate in re.findall(r'Чат: (\d+)',text):
+                  if hashlib.sha256(candidate.encode()).hexdigest()==target_hash:
+                      chats.add(int(candidate)); outbox.append((key,body,done,attempts))
+          target=next((x for x in chats if hashlib.sha256(str(x).encode()).hexdigest()==target_hash),None)
+          emit('TARGET_LOCATED',found=target is not None)
+          if target is not None:
+              for mid in sorted(target_ids):
+                  for table in ('messages','versions'):
+                      rows=db.execute('SELECT conn,body FROM '+table+' WHERE chat=? AND id=?',(target,mid)).fetchall()
+                      emit('TARGET_RECORD',mid=mid,table=table,count=len(rows))
+                      for conn,raw in rows:
+                          m=json.loads(raw)
+                          emit('TARGET_METADATA',mid=mid,conn=alias(conn),kind=kind(m),date=stamp(m.get('date')),has_reply=bool(m.get('reply_to_message')))
+              totals=db.execute('SELECT conn,count(*),min(id),max(id) FROM messages WHERE chat=? GROUP BY conn',(target,)).fetchall()
+              for conn,count,lo,hi in totals:
+                  user=db.execute('SELECT user_id FROM connection_users WHERE conn=?',(conn,)).fetchone()
+                  enabled=db.execute('SELECT enabled FROM connections WHERE id=?',(conn,)).fetchone()
+                  person=db.execute('SELECT accepted,consent_at,paused_at,consent_update FROM participants WHERE user_id=?',(user[0],)).fetchone() if user else None
+                  emit('TARGET_CONNECTION',conn=alias(conn),count=count,first_id=lo,last_id=hi,is_owner=bool(user and user[0]==owner),enabled=enabled[0] if enabled else None,accepted=person[0] if person else None,consent_at=stamp(person[1]) if person else None,paused_at=stamp(person[2]) if person else None)
+              for conn,mid,raw in db.execute('SELECT conn,id,body FROM messages WHERE chat=? AND id BETWEEN ? AND ? ORDER BY id',(target,60091,60134)):
+                  m=json.loads(raw)
+                  reply=m.get('reply_to_message') or {}
+                  emit('NEIGHBOR',mid=mid,conn=alias(conn),kind=kind(m),date=stamp(m.get('date')),edit_date=stamp(m.get('edit_date')),reply_mid=reply.get('message_id'),reply_kind=kind(reply) if reply else None)
+              for key,body,done,attempts in outbox:
+                  t=body.get('text','')
+                  matched=[mid for mid in target_ids if str(mid) in t]
+                  if matched:
+                      key_parts=key.split(':')
+                      emit('TARGET_NOTIFICATION',ids=matched,event='deleted_missing' if 'Копия отсутствует' in t else 'deleted_saved' if 'Удалено сообщение' in t else 'edited' if 'Изменено сообщение' in t else 'original' if 'Сохранено сообщение' in t else 'other',key_prefix=key_parts[:2],recipient_owner=body.get('recipient',owner)==owner,source_owner=body.get('source_user',owner)==owner,done=done,attempts=attempts)
+              # Search previously saved reply objects for metadata of a missing target.
+              for raw, in db.execute('SELECT body FROM messages WHERE chat=?',(target,)):
+                  m=json.loads(raw); reply=m.get('reply_to_message') or {}
+                  if reply.get('message_id') in target_ids:
+                      emit('TARGET_REPLY_REFERENCE',mid=reply['message_id'],kind=kind(reply),date=stamp(reply.get('date')),unavailable=reply.get('is_automatic_forward',False))
+          emit('DATABASE',quick_check=db.execute('PRAGMA quick_check').fetchone()[0],pending_inbox=db.execute('SELECT count(*) FROM inbox WHERE done=0').fetchone()[0],pending_outbox=db.execute('SELECT count(*) FROM outbox WHERE done=0').fetchone()[0])
+          journal=subprocess.run(['journalctl','-u','custos.service','--since','2026-12-30 06:30:00 UTC','--until','2026-12-30 08:15:00 UTC','-o','json','--no-pager'],capture_output=True,text=True,check=True)
+          counts=collections.Counter()
+          for line in journal.stdout.splitlines():
+              row=json.loads(line); msg=row.get('MESSAGE','')
+              tag=next((x for x in ['started','Stopped','Stopping','Started','Internal error','Telegram connection','Notification retry','Download retry','Failed','error'] if x in msg),None)
+              if tag:
+                  code=re.search(r'(?:code|type)=([A-Za-z0-9_]+)',msg)
+                  counts[tag+(':'+code.group(1) if code else '')]+=1
+                  emit('JOURNAL_EVENT',date=stamp(int(row['__REALTIME_TIMESTAMP'])/1000000),category=tag,detail=code.group(1) if code else None)
+          emit('JOURNAL_TOTALS',counts=dict(counts))
+          print('READ_ONLY_DIAGNOSTIC_FINISHED')
+          
+          PY
+      - name: Remove temporary private identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/connect-key"
