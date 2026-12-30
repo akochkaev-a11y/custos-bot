@@ -26,6 +26,10 @@ def checked_config(token, api, owner, existing=None):
         raise ValueError('Existing receiver or identity differs')
     if api.call('getWebhookInfo').get('url'):
         raise ValueError('Existing webhook must be resolved first')
+    if not me.get('can_connect_to_business'):
+        api.call('setMySettings',can_connect_to_business=True)
+        if not api.call('getMe').get('can_connect_to_business'):
+            raise ValueError('Enable Secretary Mode in BotFather')
     api.call('setMyName',name='Connect Bot')
     return {'token':token,'owner':owner,'bot_id':me['id'],'data_dir':'/var/lib/connect-line'}
 
