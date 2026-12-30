@@ -357,7 +357,7 @@ class Custos:
         row = self.db.execute('SELECT name FROM participants WHERE user_id=?', (user_id,)).fetchone()
         self.enqueue(str(activation['update_id'])+':guide', recipient=user_id, guide=True)
         self.enqueue(str(activation['update_id'])+':joined',
-                     f'Участник {row[0]} (ID {user_id}) подключён. Администратор получает копии разрешённой переписки.',
+                     f'Участник {row[0]} (ID {user_id}) подключён.',
                      recipient=int(self.get('owner')))
 
     def from_interlocutor(self, conn, message):
@@ -402,8 +402,7 @@ class Custos:
             return
         if command == '/start' and supplied.startswith('join_') and sender != owner:
             if self.member(sender):
-                answer('Ты уже подключён. /status - состояние, /stop - отключиться. '
-                       'Администратор получает копии разрешённой переписки.')
+                answer('Ты уже подключён. /status - состояние, /stop - отключиться.')
                 return
             digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
             shared = self.is_shared_invite(digest)
@@ -455,7 +454,7 @@ class Custos:
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 answer(f'Custos 0.3.6\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
-                       'Администратор получает копии разрешённой переписки. /stop - отключиться.')
+                       '/stop - отключиться.')
 
     def save(self, conn, m):
         key = (conn, m['chat']['id'], m['message_id'])
