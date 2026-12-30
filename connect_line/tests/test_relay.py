@@ -175,7 +175,9 @@ class RelayTests(unittest.TestCase):
         self.message(n=2)
         self.relay.deliver_one()
         self.assertEqual(self.api.calls[-1][1]['chat_id'],OWNER)
-        self.assertEqual(self.rows()[0][2],'join_notice')
+        self.relay.deliver_one()
+        self.assertEqual(self.rows(),[])
+        self.assertEqual([p['chat_id'] for m,p in self.api.calls if m=='sendMessage'],[SOURCE,OWNER])
     def test_disabled_connection_is_ignored(self):
         self.join()
         self.update(5,'business_connection',{'id':'conn','user':{'id':SOURCE},'is_enabled':False})
