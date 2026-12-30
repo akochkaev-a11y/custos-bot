@@ -255,7 +255,7 @@ class Relay:
                 claimed = self.db.execute('DELETE FROM outbox WHERE key=?',(key,)).rowcount
             if claimed:
                 try:
-                    self.api.call('sendMessage',chat_id=recipient,text=body['text'].split('\n\n',1)[0])
+                    pass
                 except Exception as error:
                     LOG.warning('Join notice delivery failed: %s',type(error).__name__)
             return
