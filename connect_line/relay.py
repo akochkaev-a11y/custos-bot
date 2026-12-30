@@ -175,18 +175,19 @@ class Relay:
                         'Правки, удаления и сохранение исчезающих фото не обрабатываются.\n'
                         '/invite — общая ссылка подключения. /status — состояние.\n'+self.link())
         elif command=='/status':
-            connections = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
+            connections = self.db.execute('SELECT count(*) FROM connections JOIN accounts ON accounts.id=connections.user_id '
+                                          'WHERE connections.enabled=1 AND accounts.enabled=1').fetchone()[0]
             pending = self.db.execute('SELECT count(*) FROM outbox WHERE source IS NOT NULL').fetchone()[0]
             self.answer(key,sender,f'Connect Bot: работает.\nПодключений: {connections}\nВ очереди доставки: {pending}')
 
     def bind(self, info):
         user = info['user']
+        self.db.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?)',
+                        (info['id'],user['id'],int(info['is_enabled'])))
         if not self.allowed(user['id']):
             return False
         self.db.execute('UPDATE accounts SET name=?,username=? WHERE id=?',
                         (name(user),user.get('username',''),user['id']))
-        self.db.execute('INSERT OR REPLACE INTO connections VALUES(?,?,?)',
-                        (info['id'],user['id'],int(info['is_enabled'])))
         return info['is_enabled']
 
     def connection(self, conn):

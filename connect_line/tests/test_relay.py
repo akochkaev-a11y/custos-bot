@@ -184,6 +184,20 @@ class RelayTests(unittest.TestCase):
         self.relay.deliver_one()
         self.assertEqual(self.rows(),[])
         self.assertEqual([p['chat_id'] for m,p in self.api.calls if m=='sendMessage'],[OWNER])
+    def test_connection_received_before_invite_works_after_registration(self):
+        self.update(1,'business_connection',{'id':'conn','user':{'id':SOURCE},'is_enabled':True})
+        self.message(n=2)
+        self.assertEqual(self.rows(),[])
+        self.command(3,OWNER,'/status')
+        self.assertIn('Подключений: 0',json.loads(self.rows()[0][3])['text'])
+        self.drain()
+        self.join(n=4)
+        self.command(5,OWNER,'/status')
+        self.assertIn('Подключений: 1',json.loads(self.rows()[0][3])['text'])
+        self.drain()
+        self.message(n=6)
+        self.assertEqual(self.rows()[0][:2],(OWNER,SOURCE))
+
     def test_disabled_connection_is_ignored(self):
         self.join()
         self.update(5,'business_connection',{'id':'conn','user':{'id':SOURCE},'is_enabled':False})
