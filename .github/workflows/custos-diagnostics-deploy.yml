@@ -1,0 +1,54 @@
+name: Update Custos message diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-diagnostics-deploy.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custos-tashkent-deployment
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test Custos including diagnostic failure cases
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m py_compile custos.py
+          bash -n deploy/update-diagnostics.sh
+      - name: Prepare existing deployment identity
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not raw or not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing deployment SSH key missing or invalid')
+          path=pathlib.Path(os.environ['RUNNER_TEMP'])/'connect-key'
+          path.write_text('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+          path.chmod(0o600)
+          PY
+          printf '%s\n' '62.122.216.100 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF6Ng8dh/gIMqjRCPRPb2Bzc5EK5vIlKbNFnX/CODlbL' > "$RUNNER_TEMP/connect-known-hosts"
+      - name: Back up and update only Custos diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/connect-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/connect-known-hosts" -o ConnectTimeout=10)
+          tar -cf "$RUNNER_TEMP/custos-diagnostic-update.tar" custos.py deploy/update-diagnostics.sh
+          scp "${ssh_opts[@]}" "$RUNNER_TEMP/custos-diagnostic-update.tar" root@62.122.216.100:/root/custos-diagnostic-update.tar
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'mkdir -p /root/custos-diagnostic-update && tar -xf /root/custos-diagnostic-update.tar -C /root/custos-diagnostic-update && bash /root/custos-diagnostic-update/deploy/update-diagnostics.sh'
+      - name: Remove temporary private identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/connect-key"
+

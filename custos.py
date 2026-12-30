@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Custos 0.3.5 - private Telegram Business archive. Python 3.12, stdlib only."""
+"""Custos 0.3.6 - private Telegram Business archive. Python 3.12, stdlib only."""
 import hashlib
 import hmac
 import json
@@ -32,6 +32,21 @@ UPDATES = ['message', 'business_connection', 'business_message',
 MEDIA = {'photo': 'sendPhoto', 'video': 'sendVideo', 'document': 'sendDocument',
          'audio': 'sendAudio', 'voice': 'sendVoice', 'video_note': 'sendVideoNote',
          'animation': 'sendAnimation', 'sticker': 'sendSticker'}
+DIAGNOSTIC_DAYS = 7
+TYPE_NAMES = {'text':'текст', 'photo':'фото', 'video':'видео', 'voice':'голосовое',
+              'audio':'аудио', 'document':'документ', 'animation':'анимация',
+              'sticker':'стикер', 'video_note':'видеосообщение', 'contact':'контакт',
+              'location':'геопозиция', 'poll':'опрос', 'paid_media':'платное медиа',
+              'unknown':'неизвестен'}
+
+
+def message_type(message):
+    # Media may also carry a caption; GIFs may additionally contain document.
+    for kind in ('animation', 'photo', 'video', 'voice', 'audio', 'video_note',
+                 'sticker', 'document', 'contact', 'location', 'poll', 'paid_media', 'text'):
+        if message.get(kind):
+            return kind
+    return 'unknown'
 
 
 class APIError(Exception):
@@ -155,6 +170,15 @@ class Custos:
           CREATE TABLE IF NOT EXISTS connection_users(conn TEXT PRIMARY KEY,user_id INTEGER);
           CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,path TEXT,state TEXT,
             attempts INTEGER DEFAULT 0,next_try REAL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS diagnostic_events(
+            uid INTEGER,conn TEXT,chat INTEGER,mid INTEGER,event TEXT,kind TEXT,
+            author INTEGER,sent_at INTEGER,received_at REAL,result TEXT,
+            protected INTEGER,has_file INTEGER,
+            PRIMARY KEY(uid,conn,chat,mid,event));
+          CREATE INDEX IF NOT EXISTS diagnostic_lookup ON diagnostic_events(conn,chat,mid,event,received_at);
+          CREATE INDEX IF NOT EXISTS diagnostic_expiry ON diagnostic_events(received_at);
+          CREATE TABLE IF NOT EXISTS diagnostic_errors(at REAL,category TEXT,code TEXT);
+          CREATE INDEX IF NOT EXISTS diagnostic_error_expiry ON diagnostic_errors(at);
         ''')
         self.api, self.code, self.quota = api, setup_code, quota
 
@@ -167,11 +191,112 @@ class Custos:
 
     def ingest(self, updates):
         with self.db:
+            self.prune_diagnostics()
             for update in updates:
                 self.db.execute('INSERT OR IGNORE INTO inbox(id,body) VALUES(?,?)',
                                 (update['update_id'], json.dumps(update)))
+                self.observe_update(update)
             if updates:
                 self.set('offset', max(u['update_id'] for u in updates) + 1)
+
+    def prune_diagnostics(self):
+        now = time.time()
+        if now-float(self.get('diagnostic_pruned_at')) < 86400:
+            return
+        cutoff = now-DIAGNOSTIC_DAYS*86400
+        self.db.execute('DELETE FROM diagnostic_events WHERE received_at<?', (cutoff,))
+        self.db.execute('DELETE FROM diagnostic_errors WHERE at<?', (cutoff,))
+        self.set('diagnostic_pruned_at',now)
+
+    def observe_update(self, update):
+        # Receipt metadata is committed with inbox before processing can fail.
+        # Never store text, captions, names, API credentials or media file IDs here.
+        for field,event in (('business_message','original'),('edited_business_message','edit'),
+                            ('deleted_business_messages','delete')):
+            m = update.get(field)
+            if not m:
+                continue
+            mids = m.get('message_ids',[]) if event=='delete' else [m['message_id']]
+            _, item = attachment(m)
+            for mid in mids:
+                self.db.execute('INSERT OR IGNORE INTO diagnostic_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                                (update['update_id'],m['business_connection_id'],m['chat']['id'],mid,event,
+                                 message_type(m),m.get('from',{}).get('id'),m.get('date'),time.time(),
+                                 'received',int(bool(m.get('has_protected_content'))),
+                                 int(bool(item and item.get('file_id')))))
+
+    def diagnostic_result(self, uid, result):
+        self.db.execute('UPDATE diagnostic_events SET result=? WHERE uid=?', (result,uid))
+
+    def record_error(self, category, code):
+        # Only fixed categories and numeric codes or exception class names.
+        if category not in ('connection','processing','delivery','attachment'):
+            return
+        code = str(code)
+        if not code.replace('_','').isalnum() or len(code)>64:
+            code = 'unknown'
+        with self.db:
+            self.prune_diagnostics()
+            self.db.execute('INSERT INTO diagnostic_errors VALUES(?,?,?)', (time.time(),category,code))
+
+    def matching_connections(self, conn):
+        account = self.db.execute('SELECT user_id FROM connection_users WHERE conn=?',(conn,)).fetchone()
+        if not account:
+            return [conn]
+        return [r[0] for r in self.db.execute('SELECT conn FROM connection_users WHERE user_id=?',(account[0],))]
+
+    def archived_message(self, conn, chat, mid):
+        row = self.db.execute('SELECT body FROM messages WHERE conn=? AND chat=? AND id=?',
+                              (conn,chat,mid)).fetchone()
+        if row:
+            return json.loads(row[0]),False
+        # A previous connection is eligible only for the SAME enrolled account.
+        for previous in self.matching_connections(conn):
+            if previous==conn:
+                continue
+            row = self.db.execute('SELECT body FROM messages WHERE conn=? AND chat=? AND id=?',
+                                  (previous,chat,mid)).fetchone()
+            if row:
+                return json.loads(row[0]),True
+        return None,False
+
+    def deletion_details(self, conn, chat, mid, message, previous):
+        records = []
+        cutoff = time.time()-DIAGNOSTIC_DAYS*86400
+        for candidate in self.matching_connections(conn):
+            records.extend(self.db.execute('SELECT kind,author,sent_at,received_at,result,event '
+                                           'FROM diagnostic_events WHERE conn=? AND chat=? AND mid=? '
+                                           'AND event IN (\'original\',\'edit\') AND received_at>=?',
+                                           (candidate,chat,mid,cutoff)).fetchall())
+        records.sort(key=lambda r:r[3])
+        record = next((r for r in records if r[5]=='original'),records[0] if records else None)
+        kind = message_type(message) if message else record[0] if record else 'unknown'
+        author = (message or {}).get('from',{}).get('id') if message else record[1] if record else None
+        account = self.db.execute('SELECT user_id FROM connection_users WHERE conn=?',(conn,)).fetchone()
+        direction = ('исходящее' if author==account[0] else 'входящее') if author is not None and account else 'неизвестно'
+        lines = [f'Тип: {TYPE_NAMES[kind]} | Направление: {direction}']
+        if message:
+            lines.append('Копия найдена под прежним подключением этого аккаунта.' if previous else 'Копия сохранена.')
+        elif record:
+            reasons = {'received':'обработка не завершена', 'processing_error':'ошибка обработки',
+                       'skipped_connection':'подключение выключено или аккаунт не подключён',
+                       'skipped_consent':'получено до разрешения на сбор', 'saved':'запись архива не найдена'}
+            lines.append('Копия отсутствует. Причина: '+reasons.get(record[4],'состояние не определено')+'.')
+        else:
+            lines.append('Копия отсутствует. В архиве и диагностике за 7 дней исходное сообщение не найдено. '
+                         'Telegram передал только ID удаления; тип определить нельзя.')
+        if record:
+            received = time.strftime('%d.%m.%Y %H:%M:%S',time.gmtime(record[3]+10800))
+            lines.append(f'Получено ботом: {received} МСК.')
+            if record[5]!='original':
+                lines.append('Найдена только правка, получение исходной версии не зафиксировано.')
+        errors = self.db.execute('SELECT category,code,count(*) FROM diagnostic_errors WHERE at>=? '
+                                 'GROUP BY category,code ORDER BY category,code',(time.time()-300,)).fetchall()
+        if not message and errors:
+            labels = {'connection':'связь','processing':'обработка','delivery':'доставка','attachment':'вложение'}
+            lines.append('За последние 5 минут были ошибки: '+', '.join(
+                         f'{labels[c]} {code} ({n})' for c,code,n in errors)+'. Это не доказывает причину отсутствия копии.')
+        return '\n'.join(lines)
 
     def member(self, user_id):
         if user_id == int(self.get('owner')):
@@ -321,14 +446,15 @@ class Custos:
                 count = self.db.execute('SELECT count(*) FROM messages').fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
                 members = self.db.execute('SELECT count(*) FROM participants WHERE accepted=1').fetchone()[0]
-                answer(f'Custos 0.3.5\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                answer(f'Custos 0.3.6\nСоединений: {active}\nСообщений: {count}\nУчастников: {members}\n'
+                       'Диагностика сообщений: включена, хранение 7 дней.\n'
                        f'Свободно на диске: {shutil.disk_usage(self.root).free//1024**2} МиБ\n/invite - общая ссылка. /invite_reset - заменить ссылку.')
             else:
                 count = self.db.execute('SELECT count(*) FROM messages WHERE conn IN '
                                         '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
                 active = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN '
                                          '(SELECT conn FROM connection_users WHERE user_id=?)', (sender,)).fetchone()[0]
-                answer(f'Custos 0.3.5\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
+                answer(f'Custos 0.3.6\nТвоих соединений: {active}\nТвоих сообщений: {count}\n'
                        'Администратор получает копии разрешённой переписки. /stop - отключиться.')
 
     def save(self, conn, m):
@@ -368,9 +494,14 @@ class Custos:
             update = json.loads(raw)
             if not int(self.get('owner')) and 'message' not in update:
                 continue
-            with self.db:
-                self.handle(uid, update)
-                self.db.execute('UPDATE inbox SET done=1 WHERE id=?', (uid,))
+            try:
+                with self.db:
+                    self.handle(uid, update)
+                    self.db.execute('UPDATE inbox SET done=1 WHERE id=?', (uid,))
+            except Exception:
+                with self.db:
+                    self.diagnostic_result(uid,'processing_error')
+                raise
         with self.db:
             self.db.execute('DELETE FROM inbox WHERE done=1')
 
@@ -405,27 +536,36 @@ class Custos:
         if 'deleted_business_messages' in u:
             d = u['deleted_business_messages']
             conn = d['business_connection_id']
-            if not self.connection(conn) or not self.after_consent(conn, uid):
+            if not self.connection(conn):
+                self.diagnostic_result(uid,'skipped_connection')
+                return
+            if not self.after_consent(conn, uid):
+                self.diagnostic_result(uid,'skipped_consent')
                 return
             for mid in d['message_ids']:
-                row = self.db.execute('SELECT body FROM messages WHERE conn=? AND chat=? AND id=?',
-                                      (conn,d['chat']['id'],mid)).fetchone()
-                m = json.loads(row[0]) if row else None
+                m, previous = self.archived_message(conn,d['chat']['id'],mid)
+                details = self.deletion_details(conn,d['chat']['id'],mid,m,previous)
                 self.notify(conn, f'{uid}:{mid}', 'Удалено сообщение\n' + (describe(m) if m else
-                             f'Чат: {d["chat"]["id"]} | Сообщение: {mid}\nКопия отсутствует: бот не успел его сохранить.'), m,
+                             f'Чат: {d["chat"]["id"]} | Сообщение: {mid}')+'\n'+details, m,
                              participant_event=self.from_interlocutor(conn,m))
+            self.diagnostic_result(uid,'processed')
             return
         edited = 'edited_business_message' in u
         m = u.get('edited_business_message') or u.get('business_message')
         if not m:
             return
         conn = m['business_connection_id']
-        if not self.connection(conn) or not self.after_consent(conn, uid):
+        if not self.connection(conn):
+            self.diagnostic_result(uid,'skipped_connection')
+            return
+        if not self.after_consent(conn, uid):
+            self.diagnostic_result(uid,'skipped_consent')
             return
         row = self.db.execute('SELECT body FROM messages WHERE conn=? AND chat=? AND id=?',
                               (conn,m['chat']['id'],m['message_id'])).fetchone()
         old = json.loads(row[0]) if row else None
         self.save(conn,m)
+        self.diagnostic_result(uid,'saved')
         if not edited and old is None:
             self.notify(conn, str(uid)+':original', 'Сохранено сообщение\n' + describe(m), m)
         if edited and (not old or signature(old) != signature(m)):
@@ -470,6 +610,7 @@ class Custos:
                 state, path = 'saved', str(dest)
             except APIError as e:
                 state, path = ('unavailable' if e.code in (400,403,404,413) else 'pending'), None
+                self.record_error('attachment',e.code)
                 LOG.warning('Attachment backup: code=%s', e.code)
         with self.db:
             self.db.execute('UPDATE files SET state=?,path=?,attempts=attempts+1,next_try=? WHERE id=?',
@@ -537,6 +678,7 @@ class Custos:
                             if download_error.code not in (400,403,404,413):
                                 raise
                             LOG.warning('Attachment download/upload unavailable: code=%s', download_error.code)
+                            self.record_error('attachment',download_error.code)
                             self.api.call('sendMessage', chat_id=recipient,
                                           text='Не удалось сохранить вложение: Telegram отказал в загрузке '
                                           'или отправке файла либо превышен лимит размера/места '
@@ -546,6 +688,7 @@ class Custos:
                     self.activate(activation)
                 self.db.execute('UPDATE outbox SET done=1 WHERE key=?', (key,))
         except APIError as e:
+            self.record_error('delivery',e.code)
             delay = max(e.delay, min(3600, 2**min(attempts+1,11)))
             with self.db:
                 self.db.execute('UPDATE outbox SET attempts=attempts+1,next_try=? WHERE key=?',
@@ -571,7 +714,7 @@ def main():
     webhook = bot.api.call('getWebhookInfo')
     if webhook.get('url'):
         raise SystemExit('Webhook already configured. Stop existing deployment before polling.')
-    LOG.info('Custos 0.3.5 started')
+    LOG.info('Custos 0.3.6 started')
     while running:
         try:
             updates = bot.api.call('getUpdates', offset=int(bot.get('offset')), timeout=5,
@@ -581,9 +724,11 @@ def main():
             for _ in range(10):
                 bot.deliver_one()
         except APIError as error:
+            bot.record_error('connection',error.code)
             LOG.warning('Telegram connection: code=%s', error.code)
             time.sleep(max(2, min(error.delay, 30)))
         except Exception as error:
+            bot.record_error('processing',type(error).__name__)
             LOG.error('Internal error type=%s', type(error).__name__)
             time.sleep(3)
     bot.db.close()
@@ -591,3 +736,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+
