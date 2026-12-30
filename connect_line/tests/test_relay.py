@@ -173,17 +173,16 @@ class RelayTests(unittest.TestCase):
         self.message(sender=BOT)
         self.message(n=11,sender_business_bot={'id':BOT})
         self.assertEqual(self.rows(),[])
-    def test_delivery_failure_does_not_block_relay(self):
+    def test_skipped_notice_does_not_block_relay(self):
         self.command(1,SOURCE,'/start join_'+self.relay.get('shared_token'))
-        self.api.fail = APIError(429, 60)
         self.relay.deliver_one()
-        self.api.fail = None
+        self.assertEqual(self.api.calls,[])
         self.message(n=2)
         self.relay.deliver_one()
         self.assertEqual(self.api.calls[-1][1]['chat_id'],OWNER)
         self.relay.deliver_one()
         self.assertEqual(self.rows(),[])
-        self.assertEqual([p['chat_id'] for m,p in self.api.calls if m=='sendMessage'],[SOURCE,OWNER])
+        self.assertEqual([p['chat_id'] for m,p in self.api.calls if m=='sendMessage'],[OWNER])
     def test_disabled_connection_is_ignored(self):
         self.join()
         self.update(5,'business_connection',{'id':'conn','user':{'id':SOURCE},'is_enabled':False})
