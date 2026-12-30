@@ -73,6 +73,42 @@ jobs:
           print('CONFIG_MODE',oct(stat.S_IMODE(config_path.stat().st_mode)))
           PY
           SH
+      - name: Check Connect Bot service and queues
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/custos-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/custos-known-hosts" -o ConnectTimeout=10)
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'bash -se' <<'SH'
+          set -euo pipefail
+          systemctl show connect-line.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus --no-pager
+          python3 - <<'PY'
+          import json
+          import sqlite3
+          from pathlib import Path
+
+          config = json.loads(Path('/etc/connect-line/config.json').read_text())
+          owner = int(config['owner'])
+          with sqlite3.connect('file:/var/lib/custos/archive.sqlite3?mode=ro', uri=True) as db:
+              custos_owner = db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()
+          print('OWNERS_MATCH', bool(custos_owner and int(custos_owner[0]) == owner))
+          database = Path(config['data_dir']) / 'queue.sqlite3'
+          with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
+              registered, enabled = db.execute(
+                  'SELECT count(*), count(CASE WHEN enabled=1 THEN 1 END) FROM accounts WHERE id<>?',
+                  (owner,),
+              ).fetchone()
+              print('CONNECT_REGISTERED_USERS', registered)
+              print('CONNECT_ENABLED_USERS', enabled)
+              for label, query in [
+                  ('CONNECT_ACTIVE_CONNECTIONS', 'SELECT count(*) FROM connections WHERE enabled=1'),
+                  ('CONNECT_INBOX_PENDING', 'SELECT count(*) FROM inbox'),
+                  ('CONNECT_OUTBOX_PENDING', 'SELECT count(*) FROM outbox'),
+              ]:
+                  print(label, db.execute(query).fetchone()[0])
+              print('CONNECT_SQLITE_OK', db.execute('PRAGMA quick_check').fetchone()[0] == 'ok')
+          PY
+          SH
       - name: Remove temporary private identity
         if: always()
         run: rm -f -- "$RUNNER_TEMP/custos-key"
