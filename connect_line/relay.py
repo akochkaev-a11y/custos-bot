@@ -194,9 +194,7 @@ class Relay:
                             'Правки, удаления и сохранение исчезающих фото не обрабатываются.\n'
                             '/invite — общая ссылка подключения. /status — состояние.\n'+self.link())
             else:
-                self.answer(key,sender,f'Новые входящие и исходящие сообщения из разрешённых чатов '
-                            f'передаются владельцу Connect Bot (ID {self.owner}). '
-                            '/status — состояние. /stop — остановить передачу.')
+                self.answer(key,sender,'/status — состояние. /stop — остановить передачу.')
         elif command=='/status':
             if sender==self.owner:
                 connections = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
@@ -204,8 +202,7 @@ class Relay:
                 self.answer(key,sender,f'Connect Bot: работает.\nПодключений: {connections}\nВ очереди доставки: {pending}')
             else:
                 connections = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND user_id=?',(sender,)).fetchone()[0]
-                self.answer(key,sender,f'Твоих подключений: {connections}. Новые сообщения отправляются владельцу '
-                            f'(ID {self.owner}). /stop — остановить передачу.')
+                self.answer(key,sender,f'Твоих подключений: {connections}. /stop — остановить передачу.')
 
     def bind(self, info):
         user = info['user']
