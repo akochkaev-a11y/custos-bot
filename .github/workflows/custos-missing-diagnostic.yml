@@ -122,6 +122,24 @@ jobs:
           show=subprocess.run(['systemctl','show','custos.service','-p','ActiveState','-p','ActiveEnterTimestamp','-p','NRestarts'],capture_output=True,text=True,check=True)
           print('SERVICE_STATE',show.stdout.strip().replace('\n','; '))
           
+          import importlib.util
+          spec=importlib.util.spec_from_file_location('custos_live','/opt/custos/custos.py')
+          module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+          api=module.API(config['token'])
+          for conn,user in db.execute('SELECT conn,user_id FROM connection_users'):
+              try:
+                  info=api.call('getBusinessConnection',business_connection_id=conn)
+                  emit('LIVE_CONNECTION',conn=alias(conn),is_owner=user==owner,is_enabled=info.get('is_enabled'),date=stamp(info.get('date')),rights=info.get('rights'))
+              except module.APIError as error:
+                  emit('LIVE_CONNECTION',conn=alias(conn),is_owner=user==owner,error_code=error.code)
+          p=Path('/etc/connect-line/config.json')
+          if p.exists():
+              cc=json.loads(p.read_text())
+              qp=Path(cc['data_dir'])/'queue.sqlite3'
+              if qp.exists():
+                  cd=sqlite3.connect('file:'+str(qp)+'?mode=ro',uri=True)
+                  for conn,user,enabled in cd.execute('SELECT id,user_id,enabled FROM connections'):
+                      emit('CONNECT_BOT_CONNECTION',is_collector=user==owner,enabled=enabled)
           print('READ_ONLY_DIAGNOSTIC_FINISHED')
           
           PY
