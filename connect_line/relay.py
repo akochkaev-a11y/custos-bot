@@ -144,13 +144,6 @@ class Relay:
         command, _, supplied = text.partition(' ')
         command = command.split('@')[0]
         key = f'command:{uid}'
-        if command=='/stop' and sender!=self.owner:
-            self.db.execute('UPDATE accounts SET enabled=0,pending_digest=NULL WHERE id=?',(sender,))
-            self.db.execute('UPDATE connections SET enabled=0 WHERE user_id=?',(sender,))
-            self.db.execute('DELETE FROM outbox WHERE source=? OR (recipient=? AND kind IN (?,?))',(sender,sender,'join','join_notice'))
-            self.answer(key,sender,'Передача новых сообщений остановлена. Отключи Connect Bot в автоматизации Telegram. '
-                        'Для повторного подключения снова открой общую ссылку. Уже доставленные сообщения остаются у получателя.')
-            return
         if sender==self.owner and command in ('/invite','/invite_reset'):
             if command=='/invite_reset':
                 self.set('shared_token',secrets.token_urlsafe(24))
@@ -158,46 +151,33 @@ class Relay:
                         '\nКаждый подключаемый аккаунт получает уведомление о передаче переписки в основной аккаунт. '
                         '/invite — та же ссылка; /invite_reset — заменить её.')
             return
-        if command=='/start' and supplied.startswith('join_') and sender!=self.owner:
-            if not self.allowed(sender):
-                digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
-                if not hmac.compare_digest(digest,self.digest()):
-                    self.answer(key,sender,'Ссылка недействительна. Запроси актуальную ссылку у владельца.')
-                    return
-                self.db.execute('INSERT INTO accounts VALUES(?,?,?,1,?,NULL) ON CONFLICT(id) DO UPDATE SET '
-                                'name=excluded.name,username=excluded.username,enabled=1,'
-                                'joined_update=excluded.joined_update,pending_digest=NULL',
-                                (sender,name(message['from']),message['from'].get('username',''),uid))
+        if sender!=self.owner:
+            if command!='/start' or not supplied.startswith('join_'):
+                return
+            if self.db.execute('SELECT 1 FROM accounts WHERE id=?',(sender,)).fetchone():
+                return
+            digest = hashlib.sha256(supplied[5:].encode()).hexdigest()
+            if not hmac.compare_digest(digest,self.digest()):
+                self.answer(key,sender,'Ссылка недействительна. Запроси актуальную ссылку у владельца.')
+                return
+            joined = self.db.execute('INSERT OR IGNORE INTO accounts VALUES(?,?,?,1,?,NULL)',
+                                     (sender,name(message['from']),message['from'].get('username',''),uid))
+            if joined.rowcount:
                 self.enqueue(key,sender,'join_notice',{
                     'text':f'Все новые входящие и исходящие сообщения из разрешённых тобой личных чатов '
-                           f'будут отправляться в основной аккаунт владельца Connect Bot (ID {self.owner}). '
-                           'Правки и удаления не отслеживаются, отдельного сохранения исчезающих фото нет.\n\n'
-                           'На iPhone: Telegram → Настройки → «Изм.» → Автоматизация чатов → '
-                           f'@{USERNAME}. Выбери чаты, достаточно чтения сообщений. '
-                           'На аккаунте можно подключить только одного такого бота: подключение заменит прежнего.\n'
-                           '/status — состояние. /stop — остановить передачу.'})
-                return
-        if not self.allowed(sender):
-            self.answer(key,sender,'Подключение доступно по общей ссылке владельца.')
+                           f'будут отправляться в основной аккаунт владельца Connect Bot (ID {self.owner}).'})
             return
         self.db.execute('UPDATE accounts SET name=?,username=? WHERE id=?',
                         (name(message['from']),message['from'].get('username',''),sender))
         if command in ('/start','/help'):
-            if sender==self.owner:
-                self.answer(key,sender,'Connect Bot. Сюда поступают новые входящие и исходящие сообщения '
-                            'подключённых аккаунтов с именами, ID и направлением. '
-                            'Правки, удаления и сохранение исчезающих фото не обрабатываются.\n'
-                            '/invite — общая ссылка подключения. /status — состояние.\n'+self.link())
-            else:
-                self.answer(key,sender,'/status — состояние. /stop — остановить передачу.')
+            self.answer(key,sender,'Connect Bot. Сюда поступают новые входящие и исходящие сообщения '
+                        'подключённых аккаунтов с именами, ID и направлением. '
+                        'Правки, удаления и сохранение исчезающих фото не обрабатываются.\n'
+                        '/invite — общая ссылка подключения. /status — состояние.\n'+self.link())
         elif command=='/status':
-            if sender==self.owner:
-                connections = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
-                pending = self.db.execute('SELECT count(*) FROM outbox WHERE source IS NOT NULL').fetchone()[0]
-                self.answer(key,sender,f'Connect Bot: работает.\nПодключений: {connections}\nВ очереди доставки: {pending}')
-            else:
-                connections = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND user_id=?',(sender,)).fetchone()[0]
-                self.answer(key,sender,f'Твоих подключений: {connections}. /stop — остановить передачу.')
+            connections = self.db.execute('SELECT count(*) FROM connections WHERE enabled=1').fetchone()[0]
+            pending = self.db.execute('SELECT count(*) FROM outbox WHERE source IS NOT NULL').fetchone()[0]
+            self.answer(key,sender,f'Connect Bot: работает.\nПодключений: {connections}\nВ очереди доставки: {pending}')
 
     def bind(self, info):
         user = info['user']
@@ -270,6 +250,15 @@ class Relay:
             with self.db:
                 self.db.execute('UPDATE outbox SET next_try=? WHERE key=?',(due,key))
             return
+        if kind=='join_notice':
+            with self.db:
+                claimed = self.db.execute('DELETE FROM outbox WHERE key=?',(key,)).rowcount
+            if claimed:
+                try:
+                    self.api.call('sendMessage',chat_id=recipient,text=body['text'].split('\n\n',1)[0])
+                except Exception as error:
+                    LOG.warning('Join notice delivery failed: %s',type(error).__name__)
+            return
         try:
             if kind=='media':
                 self.api.call(MEDIA[body['kind']],chat_id=recipient,**{body['kind']:body['file_id']})
@@ -279,16 +268,11 @@ class Relay:
                     params.update(parse_mode=body['parse_mode'],link_preview_options={'is_disabled':True})
                 self.api.call('sendMessage',chat_id=recipient,**params)
             with self.db:
-                if kind=='join' and self.pending_join(body):
-                    self.db.execute('UPDATE accounts SET enabled=1,pending_digest=NULL,joined_update=? WHERE id=?',
-                                    (max(body['update_id'],int(self.get('offset'))-1),body['user_id']))
                 self.set(f'next_send:{recipient}',time.time()+1.05)
                 self.db.execute('DELETE FROM outbox WHERE key=?',(key,))
         except APIError as error:
             with self.db:
-                if kind=='join_notice':
-                    self.db.execute('DELETE FROM outbox WHERE key=?',(key,))
-                elif kind=='media' and error.code in (400,403,404):
+                if kind=='media' and error.code in (400,403,404):
                     self.db.execute('UPDATE outbox SET kind=?,body=?,next_try=? WHERE key=?',
                                     ('text',json.dumps({'text':'Вложение недоступно для обычной пересылки.'}),time.time()+1,key))
                 else:

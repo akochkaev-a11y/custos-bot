@@ -63,7 +63,9 @@ class RelayTests(unittest.TestCase):
         link=self.relay.link()
         self.command(1,SOURCE,'/start join_'+self.relay.get('shared_token'))
         self.assertTrue(self.relay.allowed(SOURCE))
-        self.assertIn('основной аккаунт',json.loads(self.rows()[0][3])['text'])
+        notice = json.loads(self.rows()[0][3])['text']
+        self.assertIn('основной аккаунт',notice)
+        self.assertNotIn('Настройки',notice)
         self.drain()
         self.assertTrue(self.relay.allowed(SOURCE))
         self.join(505,2)
@@ -123,14 +125,18 @@ class RelayTests(unittest.TestCase):
         self.drain()
         self.assertEqual(self.api.calls[-1][0],'sendMessage')
         self.assertIn('недоступно',self.api.calls[-1][1]['text'])
-    def test_stop_removes_pending_source_deliveries(self):
-        self.join()
+    def test_user_commands_and_repeated_start_are_silent(self):
+        for n, command in enumerate(('/help', '/status', '/stop'), 1):
+            self.command(n,SOURCE,command)
+        self.assertEqual(self.rows(),[])
+        self.join(n=4)
         self.message()
-        self.command(11,SOURCE,'/stop')
-        self.assertFalse(self.relay.allowed(SOURCE))
-        self.assertFalse(any(r[1]==SOURCE for r in self.rows()))
-        self.drain()
-        self.assertTrue(all(p['chat_id']==SOURCE for m,p in self.api.calls if m=='sendMessage'))
+        previous = self.rows()
+        for n, command in enumerate(('/start join_'+self.relay.get('shared_token'),
+                                     '/help', '/status', '/stop'), 11):
+            self.command(n,SOURCE,command)
+        self.assertTrue(self.relay.allowed(SOURCE))
+        self.assertEqual(self.rows(),previous)
     def test_restart_does_not_repeat_completed_update(self):
         self.join()
         self.message()
