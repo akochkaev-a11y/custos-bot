@@ -1,0 +1,117 @@
+name: Reset one verified Custos participant
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/custos-participant-reset-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: custos-tashkent-deployment
+  cancel-in-progress: false
+jobs:
+  reset:
+    if: github.repository == 'akochkaev-a11y/custos-bot' && github.ref == 'refs/heads/main' && github.actor == 'akochkaev-a11y'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Prepare existing deployment identity
+        env:
+          INDIRA_SSH_KEY: ${{ secrets.INDIRA_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os,pathlib,re
+          raw=os.environ.get('INDIRA_SSH_KEY','').strip().replace('\\n','\n')
+          payload=re.sub(r'-----BEGIN OPENSSH PRIVATE KEY-----|-----END OPENSSH PRIVATE KEY-----|\s+','',raw)
+          if not raw or not re.fullmatch(r'[A-Za-z0-9+/=]+',payload):
+              raise SystemExit('Existing deployment SSH key missing or invalid')
+          path=pathlib.Path(os.environ['RUNNER_TEMP'])/'connect-key'
+          path.write_text('-----BEGIN OPENSSH PRIVATE KEY-----\n'+'\n'.join(payload[i:i+70] for i in range(0,len(payload),70))+'\n-----END OPENSSH PRIVATE KEY-----\n')
+          path.chmod(0o600)
+          PY
+          printf '%s\n' '62.122.216.100 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF6Ng8dh/gIMqjRCPRPb2Bzc5EK5vIlKbNFnX/CODlbL' > "$RUNNER_TEMP/connect-known-hosts"
+      - name: Verify live account identity and reset enrollment with backup
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_opts=(-i "$RUNNER_TEMP/connect-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/connect-known-hosts" -o ConnectTimeout=10)
+          ssh "${ssh_opts[@]}" root@62.122.216.100 'python3 -' <<'PY'
+          import hashlib,importlib.util,json,os,sqlite3,subprocess,time
+          from pathlib import Path
+          os.umask(0o077)
+          config=json.loads(Path('/etc/custos/config.json').read_text())
+          db_path=Path(config.get('data_dir','/var/lib/custos'))/'archive.sqlite3'
+          db=sqlite3.connect('file:'+str(db_path)+'?mode=ro',uri=True)
+          owner=int(db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()[0])
+          operation='participant_reset_20261230_01'
+          if db.execute('SELECT value FROM meta WHERE key=?',(operation,)).fetchone():
+              print('PARTICIPANT_RESET_ALREADY_COMPLETED')
+              raise SystemExit(0)
+          candidates={r[0] for r in db.execute('SELECT user_id FROM participants')}
+          candidates.update(r[0] for r in db.execute('SELECT user_id FROM connection_users'))
+          spec=importlib.util.spec_from_file_location('custos_reset','/opt/custos/custos.py')
+          module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+          api=module.API(config['token'])
+          target_digest='d5ac4b48a383fe0c2b2cf34c06eca61a5605277e8a709caebc86a07367c10524'
+          matches=set()
+          lookup_errors=0
+          for uid in sorted(candidates):
+              try:
+                  profile=api.call('getChat',chat_id=uid)
+                  username=profile.get('username','').casefold().lstrip('@')
+                  if username and hashlib.sha256(username.encode()).hexdigest()==target_digest:
+                      matches.add(uid)
+              except module.APIError:
+                  lookup_errors+=1
+          if len(matches)!=1:
+              print('PARTICIPANT_RESET_NOT_PERFORMED',json.dumps({'matches':len(matches),'profile_lookup_errors':lookup_errors}))
+              raise SystemExit(1)
+          target=matches.pop()
+          assert target!=owner,'Collector cannot be reset as a participant'
+          assert db.execute('SELECT 1 FROM participants WHERE user_id=?',(target,)).fetchone(),'Registered participant not found'
+          db.close()
+          print('PARTICIPANT_IDENTITY_VERIFIED')
+          subprocess.run(['systemctl','stop','custos.service'],check=True)
+          try:
+              db=sqlite3.connect(db_path)
+              backup_dir=db_path.parent/'reset-backups'
+              backup_dir.mkdir(mode=0o700,exist_ok=True)
+              backup_dir.chmod(0o700)
+              destination=backup_dir/(operation+'-'+str(time.time_ns())+'.sqlite3')
+              backup=sqlite3.connect(destination)
+              db.backup(backup); backup.close()
+              print('PARTICIPANT_RESET_BACKUP_READY')
+              archive_count=db.execute('SELECT count(*) FROM messages').fetchone()[0]
+              version_count=db.execute('SELECT count(*) FROM versions').fetchone()[0]
+              with db:
+                  # A second check makes this operation safe to rerun.
+                  assert not db.execute('SELECT 1 FROM meta WHERE key=?',(operation,)).fetchone()
+                  db.execute('UPDATE connections SET enabled=0 WHERE id IN (SELECT conn FROM connection_users WHERE user_id=?)',(target,))
+                  cancelled=0
+                  for key,raw in db.execute('SELECT key,body FROM outbox WHERE done=0').fetchall():
+                      body=json.loads(raw)
+                      if target in (body.get('source_user'),body.get('recipient'),body.get('activation',{}).get('user_id')):
+                          db.execute('UPDATE outbox SET done=1 WHERE key=?',(key,))
+                          cancelled+=1
+                  db.execute('UPDATE invitations SET expires=0 WHERE used_by=?',(target,))
+                  db.execute('DELETE FROM participants WHERE user_id=?',(target,))
+                  db.execute('INSERT INTO meta VALUES(?,?)',(operation,'completed'))
+              assert db.execute('SELECT count(*) FROM messages').fetchone()[0]==archive_count
+              assert db.execute('SELECT count(*) FROM versions').fetchone()[0]==version_count
+              assert not db.execute('SELECT 1 FROM participants WHERE user_id=?',(target,)).fetchone()
+              assert db.execute('SELECT count(*) FROM connections WHERE enabled=1 AND id IN (SELECT conn FROM connection_users WHERE user_id=?)',(target,)).fetchone()[0]==0
+              assert int(db.execute("SELECT value FROM meta WHERE key='owner'").fetchone()[0])==owner
+              assert db.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+              db.close()
+              print('PARTICIPANT_RESET_COMPLETE',json.dumps({'registration_removed':True,'archive_preserved':True,'collector_preserved':True,'pending_deliveries_cancelled':cancelled}))
+          finally:
+              subprocess.run(['systemctl','start','custos.service'],check=True)
+          subprocess.run(['systemctl','is-active','--quiet','custos.service'],check=True)
+          print('CUSTOS_ACTIVE_AFTER_PARTICIPANT_RESET')
+          
+          PY
+      - name: Remove temporary private identity
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/connect-key"
