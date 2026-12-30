@@ -286,7 +286,9 @@ class Relay:
                 self.db.execute('DELETE FROM outbox WHERE key=?',(key,))
         except APIError as error:
             with self.db:
-                if kind=='media' and error.code in (400,403,404):
+                if kind=='join_notice':
+                    self.db.execute('DELETE FROM outbox WHERE key=?',(key,))
+                elif kind=='media' and error.code in (400,403,404):
                     self.db.execute('UPDATE outbox SET kind=?,body=?,next_try=? WHERE key=?',
                                     ('text',json.dumps({'text':'Вложение недоступно для обычной пересылки.'}),time.time()+1,key))
                 else:
