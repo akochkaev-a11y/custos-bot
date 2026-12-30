@@ -7,6 +7,7 @@ import pwd
 import sqlite3
 import sys
 import tempfile
+import time
 from relay import API, APIError, USERNAME
 
 
@@ -18,19 +19,30 @@ def collector_id(database='/var/lib/custos/archive.sqlite3'):
     return int(row[0])
 
 
+def setup_call(api, method, **params):
+    for attempt in range(3):
+        try:
+            return api.call(method, **params)
+        except APIError as error:
+            if error.code != 429 or attempt == 2 or error.delay > 30:
+                raise
+            time.sleep(max(1, error.delay))
+
+
 def checked_config(token, api, owner, existing=None):
-    me = api.call('getMe')
+    me = setup_call(api,'getMe')
     if not token or me.get('username')!=USERNAME:
         raise ValueError('Wrong bot identity')
     if existing and (existing['owner']!=owner or existing['bot_id']!=me['id']):
         raise ValueError('Existing receiver or identity differs')
-    if api.call('getWebhookInfo').get('url'):
+    if setup_call(api,'getWebhookInfo').get('url'):
         raise ValueError('Existing webhook must be resolved first')
     if not me.get('can_connect_to_business'):
-        api.call('setMySettings',can_connect_to_business=True)
-        if not api.call('getMe').get('can_connect_to_business'):
+        setup_call(api,'setMySettings',can_connect_to_business=True)
+        if not setup_call(api,'getMe').get('can_connect_to_business'):
             raise ValueError('Enable Secretary Mode in BotFather')
-    api.call('setMyName',name='Connect Bot')
+    if existing is None:
+        setup_call(api,'setMyName',name='Connect Bot')
     return {'token':token,'owner':owner,'bot_id':me['id'],'data_dir':'/var/lib/connect-line'}
 
 

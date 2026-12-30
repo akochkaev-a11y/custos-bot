@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from relay import APIError, Relay, UPDATES
 from configure import checked_config, collector_id
 
@@ -195,6 +196,16 @@ class ConfigurationTests(unittest.TestCase):
         config=checked_config('test-token',api,OWNER)
         self.assertEqual(config['owner'],OWNER)
         self.assertIn(('setMyName',{'name':'Connect Bot'}),api.calls)
+    def test_existing_config_retries_rate_limited_check_without_renaming(self):
+        api = FakeAPI()
+        original = api.call
+        with patch.object(api,'call',side_effect=[APIError(429, 3), original('getMe'), {'url':''}]) as call:
+            with patch('configure.time.sleep') as sleep:
+                checked_config('test-token',api,OWNER,{'owner':OWNER,'bot_id':BOT})
+            sleep.assert_called_once_with(3)
+            self.assertEqual([entry.args[0] for entry in call.call_args_list],
+                             ['getMe','getMe','getWebhookInfo'])
+
     def test_identity_owner_webhook_checks(self):
         api=FakeAPI()
         api.info['username']='wrong_bot'
